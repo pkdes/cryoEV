@@ -66,26 +66,53 @@ python tools/backup_bulk.py [--source <laptop data dir>] [--dest <remote:path>] 
 python tools/backup_bulk.py --do                                                                    # real upload
 ```
 
-- **Config:** `--dest`, `--rclone` and `--source` default from the private `~/.cryoev/backup_bulk.json` (`{"dest": ..., "rclone": ..., "source": ...}`), which the tool only reads. With no config, `--dest` is required. Remote folder names never go in the repo.
-- **Text** (`TEXT_EXT`: json, jsonl, js, csv, txt, log, html, ...) can be rewritten or appended at any moment. It is never opened with `open()`, and rclone never reads it from the source. Each file is read twice with `jobs.common.read_shared` into `~/.cryoev/backup/stage/<relpath>`. The two reads must match. Append-only logs (`APPEND`) are cut at the last newline and only need to be a prefix of the second read. A file that keeps changing is reported as `moving`: the last staged copy is kept and the file is retried next night. Staged files are uploaded with `--checksum`.
-- **Bulk** (everything else) is write-once. rclone uploads it directly from the source, but only files older than `--min-age-min` (default 60). Younger files wait for the next night.
-- **Never uploaded:** `*.lock`, `*.tmp`, `*.part`, `.building_*`, `.old_*`, `.pull_tmp*`, `.meta_locks/`, `registry/live/**`, `registry/cache/**`, `__pycache__/`, and secrets (`.review_key`, `*key*` except `sample_key.csv`, `token*`).
-- **Box only grows:** rclone runs only with the verbs in `ALLOWED_VERBS` (copy, copyto, checksum, ...). `sync`, `move`, `delete` and `purge` are refused, and so are `--delete*`/`--remove*` flags. Every copy uses `--backup-dir <dest>_versions/<YYYYMMDD>` (a sibling of dest) and `--tpslimit 8`. One run at a time: `~/.cryoev/backup/run.lock`.
-- **Verified:** the run writes `~/.cryoev/backup/MANIFEST_<date>.sha1` (`sha1  relpath`) and `.tsv` (relpath, size, sha1) and uploads both to `<dest>/_manifests/`. Then `rclone checksum sha1 <manifest> <dest> --one-way` compares Box's server-side SHA-1 with the manifest; live files are not read again. Only a fully passing `--do` run writes `~/.cryoev/backup/last_ok.json` (`time, files, bytes, manifest, dest`). Exit 0 = ok, 1 = any failure. The last stdout line is a one-line summary for a log.
-- **Private state (encrypted):** the run also takes the small state files under `~/.cryoev` that match `PRIVATE_INCLUDE`: the roster, the services config, the predict sources, the access config, the private patterns, the box-import config, this tool's config, and each portal state dir's `audit/**`, `admin.json`, `feedback/**` and `*.json`/`*.jsonl`. Anything matching `PRIVATE_EXCLUDE` is left out. The dry run prints both lists. These files are staged the same way, into `~/.cryoev/backup/stage_private/`, and copied to `--private-dest`, which must be an rclone **crypt** remote (default: config key `private_dest`). That copy uses `--backup-dir <private-dest>_versions/<date>` and is verified with `rclone cryptcheck --one-way`, because a crypt remote has no plain hashes for `check`. With no private dest the files are staged but not uploaded. `--no-private` skips this part.
-- **Known limit:** on local NTFS, an `os.replace` onto a file that any process holds open fails, even when that process opened it with delete sharing. Each read holds the file for about 0.1 ms, so a writer that does not retry can still collide in that window. The review server's edit PUT is one such writer.
+- **Config:** `--dest`, `--rclone`, `--source` and `--private-dest` default from the private `~/.cryoev/backup_bulk.json` (`{"dest": ..., "rclone": ..., "source": ..., "private_dest": ...}`), which the tool only reads. With no config, `--dest` is required. Remote folder names never go in the repo.
+- **Text** (`TEXT_EXT`: json, jsonl, js, csv, txt, log, html, ...) can be rewritten or appended at any moment. It is never opened with `open()`, and rclone never reads it from the source.
+  - Each file is read twice with `jobs.common.read_shared` into `~/.cryoev/backup/stage/<relpath>`, and the two reads must match.
+  - Append-only logs (`APPEND`) are cut at the last newline and only need to be a prefix of the second read.
+  - A file that keeps changing is `moving`. Its last staged copy is uploaded and the file is retried next night. A moving file with **no** earlier staged copy fails the run.
+  - Staged files are uploaded with `--checksum`.
+- **Bulk** (everything else) is write-once. rclone uploads it directly from the source, but only when `max(mtime, ctime)` is older than `--min-age-min` (default 60). Using ctime catches a file that was copied in with an old mtime. Younger files wait for the next night.
+- **Never uploaded:** `*.lock`, `*.tmp`, `*.part`, `.building_*`, `.old_*`, `.pull_tmp*`, `.meta_locks/`, `registry/live/**`, `registry/cache/**`, `__pycache__/`, and key or token files (`.review_key`, `*_key.txt`, `keys/**`, `token*.txt`, `*token.json`, `*.token`). The dry run lists every excluded file by name.
+- **No silent skips:** a folder that cannot be listed, or a file that cannot be stat'ed, read or hashed, is a run error. Paths over 240 characters get the Windows `\\?\` prefix.
+- **Box only grows:** rclone runs only with the verbs in `ALLOWED_VERBS` (copy, copyto, checksum, cryptcheck, listremotes, ...). `sync`, `move`, `delete` and `purge` are refused, and so are `--delete*`/`--remove*` flags. Every copy uses `--backup-dir <dest>_versions/<YYYYMMDD-HHMMSS>` and `--tpslimit 8`. That folder is a sibling of dest, and its name is unique for each run. One run at a time: `~/.cryoev/backup/run.lock`.
+- **Verified:**
+  - The run writes `~/.cryoev/backup/MANIFEST_<YYYYMMDD-HHMMSS>.sha1` (`sha1  relpath`) and `.tsv` (relpath, size, sha1), and `--do` uploads both to `<dest>/_manifests/`.
+  - A dry run writes `DRYRUN_<stamp>.*` instead. These are never uploaded, and only the 3 newest are kept.
+  - Then `rclone checksum sha1 <manifest> <dest> --one-way` compares Box's server-side SHA-1 with the manifest. It runs even when some copies failed. Copy errors and check results are reported on separate lines.
+  - Only a fully passing `--do` run writes `~/.cryoev/backup/last_ok.json` (`time, files, bytes, manifest, dest, stale_moving, private_dest`). Exit 0 = ok, 1 = any failure. The last stdout line is a one-line summary for a log.
+- **Private state (encrypted):**
+  - **What:** the small state files under `~/.cryoev` that match `PRIVATE_INCLUDE` and no `PRIVATE_EXCLUDE` pattern. The dry run prints both lists and every excluded file.
+  - **Path:** they are staged into `~/.cryoev/backup/stage_private/` and copied to `--private-dest` with `--backup-dir <private-dest>_versions/<stamp>`, then verified with `rclone cryptcheck --one-way`.
+  - **Must be crypt:** before anything is staged or copied (dry run too), `rclone listremotes --long` must show the private dest's remote as type `crypt`. Otherwise the run fails.
+  - **Options:** with no private dest the files are staged but not uploaded. `--no-private` skips this part.
+- **Schedule:** run it at 02:00, when nobody is reviewing.
+- **Known limit:** on local NTFS, an `os.replace` onto a file that any process holds open fails, even when that process opened it with delete sharing. Each read holds the file for about 0.1 ms, so a writer that does not retry can still collide in that window. The review server's edit PUT is one such writer, and it is not changed (live audit rule). The review page keeps unsaved answers and retries, so a rare collision only delays a save.
 
-### Restore runbook: secrets the backup never holds
-Secrets are re-created, not restored. To restore everything else, `rclone copy <dest> <data dir>` and `rclone copy <private-dest> ~/.cryoev`. Older versions are under `<dest>_versions/<date>`.
+### Restore runbook
+**Point-in-time restore of the data folder.** Choose the manifest of a run you trust. `last_ok.json` names the newest one, and all of them are in `<dest>/_manifests/`. Then copy exactly the files that run listed:
+
+```
+rclone copyto "<dest>/_manifests/MANIFEST_<stamp>.tsv" manifest.tsv
+python -c "import csv,sys; r=csv.reader(open('manifest.tsv',encoding='utf-8'),delimiter='\t'); next(r); sys.stdout.writelines(x[0]+'\n' for x in r)" > files.txt
+rclone copy "<dest>" "<restore dir>" --files-from-raw files.txt --exclude "_manifests/**"
+rclone checksum sha1 "<dest>/_manifests/MANIFEST_<stamp>.sha1" "<restore dir>" --one-way
+```
+
+The live `<dest>` holds the **newest** copy of each file. A file that changed after `<stamp>` has its older copy in `<dest>_versions/<later stamp>/<relpath>` (the copy that was current at `<stamp>` is in the earliest versions folder after `<stamp>` that has that file). The final `checksum` shows which files differ. Fetch those from the versions folders.
+
+**Private state:** `rclone copy "<private-dest>" "<restore dir>"` (decrypted by the crypt remote; its config and password are needed), with older copies in `<private-dest>_versions/<stamp>`. Copy the files back into `~/.cryoev` with the services stopped.
+
+**Secrets the backup never holds.** These are re-created, not restored:
 
 | Excluded (pattern) | What it is | How to re-create it |
 |---|---|---|
 | `cloudflared.token`, `cloudflare_token.txt` | tunnel / API token | In the tunnel provider's dashboard, regenerate the tunnel token, then update the local cloudflared service with the new token. |
 | `agent_tokens.json` | per-agent API tokens | Re-issue them from the portal admin page and hand the new tokens to the agents. |
-| `.review_key`, `*key*`, `keys/` | review-package and signing keys | Re-issue them through the portal. Old review links stop working. |
+| `.review_key`, `*_key.txt`, `keys/`, private `*key*` | review-package and signing keys | Re-issue them through the portal. Old review links stop working. |
 | `*signin_link*` | sign-in links | Re-issue them from the portal. |
 | `sessions.json` | live session cookies | Nothing to do: users sign in again. |
-| `token*` (data dir) | per-check review tokens | Re-issue them when that check is reopened. |
+| `token*.txt`, `*token.json`, `*.token` (data dir) | per-check review tokens | Re-issue them when that check is reopened. |
 
 Locks, temp files, `*.bak*`, logs, `gate/`, `run/`, `preview_raw/`, `*_thumbs/`, `demo_sources/` (copies of public demo tiles) and `backup/` (this tool's own state) are left out because they are regenerated or are copies of other data.
 
