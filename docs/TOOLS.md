@@ -72,7 +72,22 @@ python tools/backup_bulk.py --do                                                
 - **Never uploaded:** `*.lock`, `*.tmp`, `*.part`, `.building_*`, `.old_*`, `.pull_tmp*`, `.meta_locks/`, `registry/live/**`, `registry/cache/**`, `__pycache__/`, and secrets (`.review_key`, `*key*` except `sample_key.csv`, `token*`).
 - **Box only grows:** rclone runs only with the verbs in `ALLOWED_VERBS` (copy, copyto, checksum, ...). `sync`, `move`, `delete` and `purge` are refused, and so are `--delete*`/`--remove*` flags. Every copy uses `--backup-dir <dest>_versions/<YYYYMMDD>` (a sibling of dest) and `--tpslimit 8`. One run at a time: `~/.cryoev/backup/run.lock`.
 - **Verified:** the run writes `~/.cryoev/backup/MANIFEST_<date>.sha1` (`sha1  relpath`) and `.tsv` (relpath, size, sha1) and uploads both to `<dest>/_manifests/`. Then `rclone checksum sha1 <manifest> <dest> --one-way` compares Box's server-side SHA-1 with the manifest; live files are not read again. Only a fully passing `--do` run writes `~/.cryoev/backup/last_ok.json` (`time, files, bytes, manifest, dest`). Exit 0 = ok, 1 = any failure. The last stdout line is a one-line summary for a log.
+- **Private state (encrypted):** the run also takes the small state files under `~/.cryoev` that match `PRIVATE_INCLUDE`: the roster, the services config, the predict sources, the access config, the private patterns, the box-import config, this tool's config, and each portal state dir's `audit/**`, `admin.json`, `feedback/**` and `*.json`/`*.jsonl`. Anything matching `PRIVATE_EXCLUDE` is left out. The dry run prints both lists. These files are staged the same way, into `~/.cryoev/backup/stage_private/`, and copied to `--private-dest`, which must be an rclone **crypt** remote (default: config key `private_dest`). That copy uses `--backup-dir <private-dest>_versions/<date>` and is verified with `rclone cryptcheck --one-way`, because a crypt remote has no plain hashes for `check`. With no private dest the files are staged but not uploaded. `--no-private` skips this part.
 - **Known limit:** on local NTFS, an `os.replace` onto a file that any process holds open fails, even when that process opened it with delete sharing. Each read holds the file for about 0.1 ms, so a writer that does not retry can still collide in that window. The review server's edit PUT is one such writer.
+
+### Restore runbook: secrets the backup never holds
+Secrets are re-created, not restored. To restore everything else, `rclone copy <dest> <data dir>` and `rclone copy <private-dest> ~/.cryoev`. Older versions are under `<dest>_versions/<date>`.
+
+| Excluded (pattern) | What it is | How to re-create it |
+|---|---|---|
+| `cloudflared.token`, `cloudflare_token.txt` | tunnel / API token | In the tunnel provider's dashboard, regenerate the tunnel token, then update the local cloudflared service with the new token. |
+| `agent_tokens.json` | per-agent API tokens | Re-issue them from the portal admin page and hand the new tokens to the agents. |
+| `.review_key`, `*key*`, `keys/` | review-package and signing keys | Re-issue them through the portal. Old review links stop working. |
+| `*signin_link*` | sign-in links | Re-issue them from the portal. |
+| `sessions.json` | live session cookies | Nothing to do: users sign in again. |
+| `token*` (data dir) | per-check review tokens | Re-issue them when that check is reopened. |
+
+Locks, temp files, `*.bak*`, logs, `gate/`, `run/`, `preview_raw/`, `*_thumbs/`, `demo_sources/` (copies of public demo tiles) and `backup/` (this tool's own state) are left out because they are regenerated or are copies of other data.
 
 ## Nightly conversion mirror: `tools/mirror_conversions.py`
 Copies each **finished** conversion (`status.json` state `done`) from `<raw_tiles>` to the desktop share ("queue-share"), verified, and never deletes anything there:

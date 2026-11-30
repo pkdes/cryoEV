@@ -273,5 +273,102 @@ class EndToEnd(unittest.TestCase):
             held.close()
 
 
+PRIVATE_OK = {
+    "portal_roster.json": b'{"users": []}',
+    "services.json": b"{}",
+    "portal/audit/portal.jsonl": b'{"e": 1}\n{"e": 2}\n',
+    "portal/feedback.jsonl": b'{"f": 1}\n',
+    "portal-access-preview/roster.json": b"{}",
+}
+PRIVATE_SECRET = {
+    "portal/sessions.json": b"COOKIESECRET",
+    "agent_tokens.json": b"TOKENSECRET",
+    "cloudflared.token": b"TUNNELSECRET",
+    "cloudflare_token.txt": b"CFSECRET",
+    "keys/review.key": b"KEYSECRET",
+    "someone_signin_link.txt": b"LINKSECRET",
+    "portal_roster.json.bak-20261106": b"BAKSECRET",
+    "portal/audit/portal.jsonl.lock": b"",
+    "portal/data_thumbs/0f/a.jpg": b"jpg",
+    "demo_sources/t.json": b"{}",
+    "logs/x.log": b"x\n",
+    "gate/timings.jsonl": b"{}\n",
+    "backup/stage/r.json": b"{}",
+}
+
+
+class PrivateScan(unittest.TestCase):
+    def test_secrets_never_staged(self):
+        tmp = Path(tempfile.mkdtemp(prefix="bkb_"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        make_tree(tmp / "home", {**PRIVATE_OK, **PRIVATE_SECRET})
+        files, skipped = B.private_scan(tmp / "home")
+        self.assertEqual(set(files), set(PRIVATE_OK))
+        B.stage(tmp / "home", files, tmp / "stage")
+        staged = tree(tmp / "stage")
+        self.assertEqual(set(staged), set(PRIVATE_OK))
+        self.assertFalse(any(b"SECRET" in v for v in staged.values()))
+
+
+@unittest.skipUnless(HAVE_RCLONE, "rclone not found")
+class PrivateCrypt(unittest.TestCase):
+    """The private part against an ad-hoc local crypt remote (`:crypt,remote=<dir>,password=<obscured>:`)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bkb_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.src, self.state, self.home = self.tmp / "data", self.tmp / "state", self.tmp / "home"
+        make_tree(self.src, {"review/p/a.json": b"{}"})
+        make_tree(self.home, {**PRIVATE_OK, **PRIVATE_SECRET})
+        pw = subprocess.run([RCLONE, "obscure", "test-only-pw"], capture_output=True, text=True).stdout.strip()
+        self.enc = self.tmp / "enc"
+        self.crypt = f":crypt,remote='{self.enc.as_posix()}',password='{pw}':"
+
+    def go(self, do, day="20261201"):
+        out = io.StringIO()
+        rc = B.run(self.src, str(self.tmp / "remote" / "d"), RCLONE, do=do, state=self.state,
+                   now=datetime.strptime(day, "%Y%m%d"), out=lambda s: print(s, file=out),
+                   private_root=self.home, private_dest=self.crypt + "state")
+        return rc, out.getvalue()
+
+    def test_dry_run_uploads_nothing_and_prints_lists(self):
+        rc, out = self.go(do=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("private include:", out)
+        self.assertIn("private exclude:", out)
+        self.assertIn(f"would upload {len(PRIVATE_OK)} files", out.split("private:")[1])
+        self.assertEqual(tree(self.enc), {})
+
+    def test_do_encrypts_cryptchecks_and_versions(self):
+        rc, out = self.go(do=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("cryptcheck ok", out)
+        enc = tree(self.enc)
+        self.assertTrue(enc)
+        blob = b"".join(enc.values()) + "".join(enc).encode()
+        for needle in (b"COOKIESECRET", b"TOKENSECRET", b"users", b"portal_roster", b"audit"):
+            self.assertNotIn(needle, blob, "plaintext on the crypt remote")
+        (self.home / "portal_roster.json").write_bytes(b'{"users": [1]}')
+        rc, out = self.go(do=True, day="20261202")
+        self.assertEqual(rc, 0, out)
+        restore = self.tmp / "restore"
+        subprocess.run([RCLONE, "copy", self.crypt + "state_versions/20261202", str(restore)], check=True)
+        self.assertEqual((restore / "portal_roster.json").read_bytes(), b'{"users": []}')
+        self.assertTrue((self.state / "last_ok.json").is_file())
+
+    def test_cryptcheck_failure_blocks_last_ok(self):
+        real = B.rclone
+
+        def failing(exe, verb, *a, **k):
+            if verb == "cryptcheck":
+                return subprocess.CompletedProcess([], 1, "", "ERROR : x: files differ")
+            return real(exe, verb, *a, **k)
+        with mock.patch.object(B, "rclone", failing):
+            rc, out = self.go(do=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("cryptcheck failed", out)
+        self.assertFalse((self.state / "last_ok.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

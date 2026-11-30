@@ -29,6 +29,14 @@ sha1) list every file of this run; both go to <dest>/_manifests/. Then `rclone c
 nothing is downloaded and no live source file is opened again). Only when everything passed is
 <state>/last_ok.json written ({time, files, bytes, manifest, dest}). Exit 0 = ok, 1 = any failure, 2 = usage.
 
+Private state (encrypted): files under ~/.cryoev matching PRIVATE_INCLUDE and none of PRIVATE_EXCLUDE (session
+cookies, tokens, keys, sign-in links, backups, locks, logs, thumbnails, this tool's own state) are staged the same way
+(read_shared, two matching reads) into <state>/stage_private/ and copied to --private-dest (an rclone crypt remote;
+default from the private config key "private_dest"; without one the part is staged but not uploaded) with
+--backup-dir <private-dest>_versions/<YYYYMMDD>, then verified with `rclone cryptcheck --one-way` (a crypt remote
+keeps no plain hashes, so `check` cannot). Not in the plain manifest. Excluded secrets are re-created, not restored:
+see docs/TOOLS.md "Restore runbook".
+
 Dry run (the default): staging + manifest + `rclone copy --dry-run`; prints what WOULD upload (count, bytes, top
 folders). Writes nothing to the remote and never writes last_ok.json. Nothing is ever written inside --source.
 """
@@ -66,9 +74,21 @@ EXCLUDE_PATHS = ["registry/live/**", "registry/cache/**", "**/.meta_locks/**", "
 EXCLUDE_NAMES = ["*.lock", "*.tmp", "*.part", "*.mirror-part", ".building_*", ".old_*", ".pull_tmp*",
                  ".review_key", "*key*", "token*"]
 KEY_NAME_OK = ["sample_key.csv"]      # a lab table (grid -> sample), not a secret: exempt from *key*
-ALLOWED_VERBS = {"copy", "copyto", "checksum", "lsf", "lsjson", "size", "version"}
+ALLOWED_VERBS = {"copy", "copyto", "checksum", "cryptcheck", "lsf", "lsjson", "size", "version"}
 REFUSED_ARGS = ("--delete", "--remove", "--max-delete")        # never with copy; refused outright
 RETRIES = 3
+
+# Private state under ~/.cryoev (relpaths from there): included only when it matches PRIVATE_INCLUDE and no
+# PRIVATE_EXCLUDE pattern (a pattern without "/" matches the file name, one with "/" the relpath).
+PORTAL_DIRS = ["portal", "portal-access", "portal-preview", "portal-access-preview"]
+PRIVATE_INCLUDE = (["portal_roster.json", "services.json", "predict_sources.json", "cloudflare_access.json",
+                    "private_patterns.txt", "box_import.json", "backup_bulk.json"]
+                   + [f"{d}/{p}" for d in PORTAL_DIRS
+                      for p in ("audit/**", "admin.json", "feedback/**", "*.json", "*.jsonl")])
+PRIVATE_EXCLUDE = ["sessions.json", "*token*", "*key*", "keys/**", "*signin_link*", "agent_tokens.json",
+                   "cloudflared.token", "cloudflare_token.txt", "*.bak*", "*.lock", "*.tmp", "logs/**", "gate/**",
+                   "run/**", "preview_raw/**", "**/*_thumbs/**", "demo_sources/**", "backup/**", "backups/**"]
+PRIVATE_MAX_MB = 200                  # audit logs grow forever; a file over this is reported, not staged
 
 
 class Refused(RuntimeError):
@@ -93,6 +113,44 @@ def _glob_rx(pattern):
 
 
 EXCLUDE_RX = [_glob_rx(p) for p in EXCLUDE_PATHS]
+PRIVATE_INC_RX = [_glob_rx(p) for p in PRIVATE_INCLUDE]
+PRIVATE_EXC = [(p, _glob_rx(p)) for p in PRIVATE_EXCLUDE]
+
+
+def private_classify(rel):
+    """'include', 'excluded' or 'not-listed' for one relpath under ~/.cryoev."""
+    name = rel.rsplit("/", 1)[-1].lower()
+    for p, rx in PRIVATE_EXC:
+        if (rx.match(rel) if "/" in p else fnmatch.fnmatchcase(name, p.lower())):
+            return "excluded"
+    return "include" if any(rx.match(rel) for rx in PRIVATE_INC_RX) else "not-listed"
+
+
+def private_scan(root):
+    """({rel: (size, mtime)} to stage, Counter of skip reasons). Never descends into an excluded dir."""
+    root, out, skipped = Path(root), {}, Counter()
+    if not root.is_dir():
+        return out, skipped
+    for dirpath, dirnames, filenames in os.walk(root):
+        reld = Path(dirpath).relative_to(root).as_posix()
+        reld = "" if reld == "." else reld + "/"
+        dirnames[:] = sorted(d for d in dirnames if not any(
+            "/" in p and rx.match(f"{reld}{d}/x") for p, rx in PRIVATE_EXC))
+        for fn in sorted(filenames):
+            rel = reld + fn
+            why = private_classify(rel)
+            if why != "include":
+                skipped[why] += 1
+                continue
+            try:
+                st = os.stat(os.path.join(dirpath, fn))
+            except OSError:
+                continue
+            if st.st_size > PRIVATE_MAX_MB * 1024 * 1024:
+                skipped["too-big"] += 1
+                continue
+            out[rel] = (st.st_size, st.st_mtime)
+    return out, skipped
 
 
 def classify(rel):
@@ -343,7 +401,37 @@ def top_folders(rels, sizes):
 
 # ---- run -----------------------------------------------------------------------------------------------------
 
-def run(source, dest, exe, do=False, state=STATE, min_age_min=60, now=None, out=print):
+def private_part(root, pdest, exe, day, do, state, out):
+    """Stage the private state and copy it to the crypt remote; cryptcheck it on --do. -> (summary, errors)"""
+    files, skipped = private_scan(root)
+    if not do:
+        out("  private include: " + ", ".join(PRIVATE_INCLUDE))
+        out("  private exclude: " + ", ".join(PRIVATE_EXCLUDE))
+    pstage = Path(state) / "stage_private"
+    st = stage(root, files, pstage)
+    errors = list(st["errors"])
+    rels = sorted(r for r in files if (pstage / r).is_file())
+    for rel in st["moving"]:
+        out(f"  moving (private, kept last copy): {rel}")
+    if not pdest:
+        return f"private: staged {len(rels)}, NOT uploaded (no --private-dest)", errors
+    n, b, _, e = copy_list(exe, pstage, pdest, rels, day, not do, state, "private")
+    errors += e
+    checked = ""
+    if do and not errors:
+        r = rclone(exe, "cryptcheck", pstage, pdest, "--one-way", "--tpslimit", "8")
+        if r.returncode != 0:
+            bad = [ln for ln in r.stderr.splitlines() if "ERROR" in ln][:20]
+            errors.append("rclone cryptcheck failed: " + "; ".join(bad or [r.stderr.strip()[-300:]]))
+        else:
+            checked = ", cryptcheck ok"
+    verb = "uploaded" if do else "would upload"
+    return (f"private: staged {len(rels)} ({len(st['changed'])} changed), {verb} {n} files {b / 1e6:.2f} MB; "
+            f"{skipped['excluded']} excluded, {skipped['too-big']} too big{checked}"), errors
+
+
+def run(source, dest, exe, do=False, state=STATE, min_age_min=60, now=None, out=print,
+        private_root=None, private_dest=None):
     t0 = time.time()
     source, state = Path(source), Path(state)
     if not source.is_dir():
@@ -393,6 +481,11 @@ def run(source, dest, exe, do=False, state=STATE, min_age_min=60, now=None, out=
                     errors.append("rclone checksum failed: " + "; ".join(bad or [r.stderr.strip()[-300:]]))
                 else:
                     checked = ", checksum ok"
+        psum = ""
+        if private_root is not None:
+            psum, perr = private_part(private_root, private_dest, exe, day, do, state, out)
+            errors += perr
+            psum = "; " + psum
         total_b = sum(s for _, s, _ in rows)
         for t, n, b in top_folders(up1 + up2, sizes):
             out(f"  {t:32} {n:7} files {b / 1e9:9.3f} GB")
@@ -404,12 +497,13 @@ def run(source, dest, exe, do=False, state=STATE, min_age_min=60, now=None, out=
         line = (f"backup_bulk {'DRY-RUN' if dry else 'DO'} {day}: {verb} {n1 + n2} files {(b1 + b2) / 1e9:.3f} GB "
                 f"(text {n1}, bulk {n2}); manifest {len(rows)} files {total_b / 1e9:.3f} GB; staged {st['staged']} "
                 f"({len(st['changed'])} changed, {len(st['moving'])} moving); {young} bulk too young; "
-                f"{found['excluded']} excluded; {len(errors)} errors{checked}; {time.time() - t0:.0f}s")
+                f"{found['excluded']} excluded; {len(errors)} errors{checked}{psum}; {time.time() - t0:.0f}s")
         out(line)
         if do and not errors:
             (state / "last_ok.json").write_text(json.dumps(
                 {"time": now.isoformat(timespec="seconds"), "files": len(rows), "bytes": total_b,
-                 "manifest": sha.name, "dest": dest}, indent=1), encoding="utf-8")
+                 "manifest": sha.name, "dest": dest,
+                 "private_dest": private_dest if private_root is not None else None}, indent=1), encoding="utf-8")
         return 1 if errors else 0
     finally:
         lock.close()
@@ -439,6 +533,11 @@ def main(argv=None):
     ap.add_argument("--state", type=Path, default=STATE, help="stage/manifest/lock dir (default ~/.cryoev/backup)")
     ap.add_argument("--config", type=Path, default=CONFIG)
     ap.add_argument("--min-age-min", type=float, default=60, help="bulk files younger than this wait (default 60)")
+    ap.add_argument("--private-root", type=Path, default=Path.home() / ".cryoev",
+                    help="private state root (default ~/.cryoev)")
+    ap.add_argument("--private-dest", help="rclone crypt remote path for the private state (default: config "
+                    "'private_dest'; none = staged, not uploaded)")
+    ap.add_argument("--no-private", action="store_true", help="skip the private state part")
     ap.add_argument("--do", action="store_true", help="really upload (default: dry run)")
     a = ap.parse_args(argv)
     try:
@@ -451,7 +550,9 @@ def main(argv=None):
         if not source:
             from data_utils.config import laptop_root
             source = laptop_root()
-        return run(source, dest, exe, do=a.do, state=a.state, min_age_min=a.min_age_min)
+        return run(source, dest, exe, do=a.do, state=a.state, min_age_min=a.min_age_min,
+                   private_root=None if a.no_private else a.private_root,
+                   private_dest=a.private_dest or cfg.get("private_dest"))
     except (RuntimeError, OSError, ValueError) as e:
         print(f"backup_bulk: FAILED {e}", file=sys.stderr)
         return 1
