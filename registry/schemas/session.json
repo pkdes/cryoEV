@@ -287,6 +287,18 @@
       "pattern": "^[a-z][a-z0-9_-]{0,31}$",
       "description": "the agent that uploaded it for uploaded_by (a write token's agent, round 11 #65)"
      },
+     "origin": {
+      "type": "string",
+      "enum": [
+       "box"
+      ],
+      "description": "where the raw came from when not a browser/agent upload: box = pulled from Box by the portal (portal/predict_parts/box_import.py)"
+     },
+     "remote": {
+      "type": "string",
+      "maxLength": 400,
+      "description": "the rclone path of the Box folder the raw was pulled from (origin box)"
+     },
      "grids": {
       "type": "array",
       "items": {

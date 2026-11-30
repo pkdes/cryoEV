@@ -929,7 +929,8 @@ class WriteStatic(unittest.TestCase):
             ("POST", "/predict/api/upload/{uid}/create"), ("POST", "/predict/api/upload/{uid}/cancel"),
             ("GET", "/predict/api/upload/{uid}"), ("GET", "/predict/api/preparing/{tid}"),
             ("GET", "/predict/new/session/{key}/"), ("POST", "/predict/new/session/{key}/"),
-            ("GET", "/predict/api/convert/{cid}"), ("POST", "/results/{ps}/compute"), ("POST", "/feedback/")}))
+            ("GET", "/predict/api/convert/{cid}"), ("POST", "/results/{ps}/compute"), ("POST", "/feedback/"),
+            ("POST", "/predict/api/box/list"), ("POST", "/predict/api/upload/{uid}/box")}))
         self.assertEqual(APP.BEARER_WRITE_ROUTES & APP.BEARER_ROUTES, frozenset())
         have = {(m, getattr(r, "path", None)) for r in self.app.routes for m in (getattr(r, "methods", None) or ())}
         self.assertEqual(APP.BEARER_WRITE_ROUTES - have, set())                  # every pair is a real route
@@ -1060,6 +1061,8 @@ class Writes(TPM.Base):
             "/predict/new/session/{key}/": ("POST", "/predict/new/session/nokey/", b"confirm=yes", form),
             "/results/{ps}/compute": ("POST", f"/results/{ps}/compute", b"", form),
             "/feedback/": ("POST", "/feedback/", b"kind=bug", form),   # no text: refused by the handler (400)
+            "/predict/api/box/list": ("POST", "/predict/api/box/list", b"{}", "application/json"),     # 503: no config
+            "/predict/api/upload/{uid}/box": ("POST", f"/predict/api/upload/{UPLOAD_X}/box", b"{}", "application/json"),
         }
 
     def staged(self, uid) -> Path:
@@ -1095,6 +1098,10 @@ class Writes(TPM.Base):
 
     # ---- the control: a read token gets 403 on every write route (and a write token reaches the handler)
     def test_read_token_is_403_on_every_write_route_write_token_reaches_the_handler(self):
+        # the Box routes: never the real ~/.cryoev/box_import.json in a test (no config = 503, past the token gate)
+        env = mock.patch.dict(os.environ, {"CJ_BOX_IMPORT_CONFIG": str(self.root / "no_box_import.json")})
+        env.start()
+        self.addCleanup(env.stop)
         paths = self.write_paths()
         self.assertEqual(len(paths), len(APP.BEARER_WRITE_ROUTES))
         fb_before = len(FS.read_all(FS.feedback_path(self.env.state)))

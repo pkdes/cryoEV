@@ -57,7 +57,10 @@ the portal; that is why the Admin page labels this door "unverified". The portal
    registry is append-only; the importers are the safety net (`cryoev register`).
 2. **Dry run first, read the plan, then `--do`.** A dry run prints exactly what would be written; for a wrapped
    script without its own dry run it prints the command and says the outputs are not checked.
-3. **Nothing under Box**, read or write. Pull destinations are refused under Box / `Cryo-image-processing`
+3. **Nothing under Box**, read or write, with one exception. `cryoev import-raw` has the *portal* read a raw session
+   folder from Box (`rclone lsjson` / `copy` / `check` / `hashsum` only, never a write to Box). It reads only folders
+   under the roots in `~/.cryoev/box_import.json`, only for the people listed there (PKD's OK, 2026-11-30;
+   `portal/predict_parts/box_import.py`). Pull destinations are refused under Box / `Cryo-image-processing`
    (`data_utils/path_guard.py`) and inside the data folders or the repo (compared by real path); pull sources under
    them are refused too.
 4. **Blind audits stay blind.** Never open a `_work_*` folder under `<CryoAI-laptop>/review` (a compare package's
@@ -78,7 +81,7 @@ set-production`, `cryoev roboflow ...`: exit 3, with a pointer here). The user r
 | Setting a model to production / promoting | the lab's default model | the user: `python registry/registry.py set-status <model> production --who pujan`; the registry refuses it with `CRYOEV_VIA` set |
 | `git push` | deploys code to gpu-desktop; public repo | the user, after the pre-push scan (`.githooks/pre-push`) |
 | Sending work to gpu-desktop (`jobs/sync.py push`, `push-predict`, `local`) | uses the shared GPU | the user's OK each time; the agent prepares the bundle and stops |
-| Anything under Box | not ours to change | nobody |
+| Anything under Box, except `import-raw`'s read (rule 3) | not ours to change | nobody |
 
 ## The CLI: `python -m cryoev`
 
@@ -87,6 +90,7 @@ set-production`, `cryoev roboflow ...`: exit 3, with a pointer here). The user r
 | `status [--share \\<gpu-desktop>\cj] [--json]` | read | services (`tools/services.py` status), desktop jobs (the monitor's `live.json` snapshot, or the queue itself via `jobs/sync.py` with `--share`), review packages with cards decided / total (`portal/titles.py`, counts only), open feedback |
 | `find <text> [--entity E] [--status S] [--json]` | read | registry ids containing the text (`registry.current`) |
 | `show <id> [--json]` | read | `registry/registry.py show`; `--json` = the current record only, the same JSON |
+| `import-raw --from "box:<folder>" --session YYYYMMDD [--include ...] [--exclude "*atlas*"] [--samples "1=label,..."] [--do]` | write | a raw session from Box into a conversion. Dry run: this machine's rclone lists the folder. `--do`: the portal API with a read + write token (`$CRYOEV_URL`, `$CRYOEV_TOKEN`); the portal pulls the files into a raw upload session, checks them against Box SHA-1, then converts and registers them as an upload (`source.origin = box`) |
 | `lineage <id> [--json]` | read | the Data page's lineage walk back to the imaging sessions (`portal/modules/data.py`) |
 | `review progress <package> [--json]` | read | counts only; refuses `_work_*` and `--decisions` while the package is not applied |
 | `feedback list [--json]` | read | `python -m portal.feedback_store list` |

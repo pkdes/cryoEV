@@ -241,6 +241,41 @@ class Client:
                     cur = self.upload_state(uid)
                     offset = int((cur.get("received") or {}).get(name) or 0)
 
+    def box_list(self, remote: str, include=(), exclude=()):
+        """The raw files in a Box folder the portal may read (rclone path, e.g. "box:Carney Lab Shared/Data/Cryo EM/
+        Pujan/20261125"; include / exclude: shell patterns on the name). Only for people the portal's Box config
+        lists. -> {"remote", "files": [{name, size}], "left": [{name, why}], "total"}."""
+        return self.post_json("/predict/api/box/list", {"remote": remote, "include": list(include),
+                                                         "exclude": list(exclude)})
+
+    def import_box(self, remote: str, fields: dict, include=(), exclude=(), create: bool = True,
+                   timeout: float = 4 * 3600.0, every: float = 10.0, progress=None):
+        """A raw upload whose files the portal pulls from Box itself (no bytes through this computer), then (create)
+        the conversion, as a raw upload's. fields: the raw form's (session, recipe, gpu, sample_<grid>).
+        -> {"upload", "box": the pull's state, "conversion": id or None, "href"}. Raises ApiError, TimeoutError."""
+        listed = self.box_list(remote, include, exclude)
+        if not listed["files"]:
+            raise ApiError(400, "no raw files match in that Box folder")
+        decl = [{"name": f["name"], "size": f["size"]} for f in listed["files"]]
+        st = self.post_json("/predict/api/upload", {"kind": "raw", "fields": dict(fields), "files": decl})
+        uid = st["upload"]
+        box = self.post_json(f"/predict/api/upload/{_seg(uid)}/box", {"remote": listed["remote"]})["box"]
+        end = time.monotonic() + timeout
+        while box and box.get("state") == "pulling":
+            if time.monotonic() > end:
+                raise TimeoutError(f"upload {uid}: still pulling from Box")
+            time.sleep(every)
+            box = self.upload_state(uid).get("box") or {}
+            if progress:
+                progress(box)
+        out = {"upload": uid, "box": box, "conversion": None, "href": None}
+        if (box or {}).get("state") != "done" or not create:
+            return out
+        href = self.post_json(f"/predict/api/upload/{_seg(uid)}/create", {}).get("href") or ""
+        out["href"] = href
+        out["conversion"] = location_part(href, r"^/predict/convert/([^/]+)/")
+        return out
+
     def upload_state(self, uid: str):
         return self.get(f"/predict/api/upload/{_seg(uid)}")
 

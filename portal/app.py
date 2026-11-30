@@ -133,6 +133,7 @@ BEARER_WRITE_ROUTES = frozenset({
     ("POST", "/predict/api/upload"), ("POST", "/predict/api/upload/{uid}/file"),
     ("POST", "/predict/api/upload/{uid}/create"), ("POST", "/predict/api/upload/{uid}/cancel"),
     ("GET", "/predict/api/upload/{uid}"), ("GET", "/predict/api/preparing/{tid}"),
+    ("POST", "/predict/api/box/list"), ("POST", "/predict/api/upload/{uid}/box"),   # raw from Box (allowlisted people)
     ("GET", "/predict/new/session/{key}/"), ("POST", "/predict/new/session/{key}/"),
     ("GET", "/predict/api/convert/{cid}"),
     ("POST", "/results/{ps}/compute"),
@@ -230,6 +231,8 @@ AUDIT_LABELS = {      # route template -> (action, frequent: first per 10 min wr
     "/predict/api/upload/{uid}/file": ("upload chunk", True),
     "/predict/api/upload/{uid}/create": ("prediction set created", False),
     "/predict/api/upload/{uid}/cancel": ("upload cancelled", False),
+    "/predict/api/box/list": ("Box folder listed", False),
+    "/predict/api/upload/{uid}/box": ("raw pulled from Box", False),
     "/predict/new/upload/": ("prediction set created", False),
     "/predict/new/session/{key}/": ("prediction set created", False),
     "/predict/new/raw/": ("conversion started", False),

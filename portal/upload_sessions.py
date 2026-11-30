@@ -284,6 +284,9 @@ def conversion_entry(conv_dir: Path, meta: dict, sid: str) -> dict:
         entry["derived_from"] = meta["derived_from"]
     if isinstance(meta.get("made_via"), str) and meta["made_via"]:   # an agent's upload (convert.json, round 11 #65)
         entry["uploaded_via"] = meta["made_via"]
+    src = meta.get("source") if isinstance(meta.get("source"), dict) else {}
+    if src.get("origin") == "box" and isinstance(src.get("remote"), str):   # pulled from Box by the portal (11-30)
+        entry["origin"], entry["remote"] = "box", src["remote"]
     return {k: v for k, v in entry.items() if v is not None or k == "uploaded_by"}
 
 

@@ -105,6 +105,8 @@ gets `403 "This token is read-only..."`.
 | `GET /predict/api/upload/{uid}` | `upload_state(uid)` | what has arrived |
 | `POST /predict/api/upload/{uid}/create` | `upload(..., create=True)` | starts the analysis (tiles) or the conversion (raw) |
 | `POST /predict/api/upload/{uid}/cancel` | `cancel_upload(uid)` | gives the upload up |
+| `POST /predict/api/box/list` | `box_list(remote, include, exclude)` | the raw files in a Box folder the portal may read (people and roots in `~/.cryoev/box_import.json`) |
+| `POST /predict/api/upload/{uid}/box` | `import_box(...)` | the portal pulls a raw upload's declared files from that Box folder (rclone, read only), checks them against Box SHA-1; poll `GET /predict/api/upload/{uid}` (`box.state`), then `create` |
 | `GET /predict/api/preparing/{tid}` | `preparing(tid)`, `wait(tid)` | the new set's progress; `href` names the set when done |
 | `GET /predict/new/session/{key}/?json=1` | `session_form(key)` | a session's form data: `sig`, its samples, the models you may pick (an agent gets 404 without `json=1`) |
 | `POST /predict/new/session/{key}/` | `predict_session(key, ...)` | starts an analysis of a session's tiles |

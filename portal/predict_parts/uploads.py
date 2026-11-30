@@ -39,6 +39,7 @@ from portal.predict_parts.create import (_CREATES, _CREATE_LOCK, check_nm, chose
 from portal.predict_parts import common as COMMON
 from portal.predict_parts import runner as RUNNER
 from portal.predict_parts import create as CREATE
+from portal.predict_parts import box_import as BOX
 
 
 # ---------------------------------------------------------------- upload (multipart, streamed to disk)
@@ -306,7 +307,7 @@ def upload_state(d: Path, meta: dict) -> dict:
     return {"schema": SCHEMA_UPLOAD, "upload": meta["id"], "kind": meta["kind"], "chunk": COMMON.CHUNK_BYTES,
             "received": upload_received(d, meta), "done": list(meta.get("done") or []),
             "skipped": list(meta.get("skipped") or []),
-            "total": sum(meta["declared"].values())}
+            "total": sum(meta["declared"].values()), "box": BOX.box_state(d, meta)}
 
 
 def skipped_names(meta: dict) -> set:
@@ -679,6 +680,10 @@ def upload_create(cfg, user, d: Path, meta: dict) -> str:
                 return ps_dir
             start_create(uid, user["id"], run, back="/predict/new/upload/", upload=uid)
         return f"/predict/preparing/{uid}/"
+    box = BOX.box_state(d, meta)
+    if box and box["state"] != "done":                # a pull from Box still running (or failed: start again)
+        raise Refusal(f"The files are still coming from Box ({box['state']}"
+                      f"{': ' + box['error'] if box.get('error') else ''}).", 409)
     raw = raw_fields(cfg, user, fields)
     check_sample_source(raw, meta["declared"])
     check_conv_cap(cfg, user)
@@ -728,7 +733,8 @@ def upload_create(cfg, user, d: Path, meta: dict) -> str:
     check_gpu(raw)
     write_sample_key(files, raw)                     # before conversion: labels are baked into tile names
     conv = new_conversion(cfg, user, raw, upload_files=files,
-                          source={"kind": "upload", "files": [n for n in meta["declared"] if n in present]},
+                          source={"kind": "upload", "files": [n for n in meta["declared"] if n in present],
+                                  **BOX.source_extra(meta)},
                           nbytes=nbytes, skipped=left, made_via=via)
     return f"/predict/convert/{conv.name}/"
 

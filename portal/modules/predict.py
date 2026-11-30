@@ -221,6 +221,7 @@ from portal.predict_parts.raw import (MRC_MAGIC, SIDECAR_EXT, TIFF_MAGIC, _RECIP
                                       file_problem, gpu_check, image_ref_problem, processing_repo, raw_fields,
                                       raw_montages, raw_problem, raw_sessions, recipes, session_recipe,
                                       sidecar_images, sidecar_problems, test_hooks, valid_session_id)
+from portal.predict_parts import box_import as BOX
 from portal.predict_parts.disk import (Reservation, _RESERVED, _RES_DEV, _RES_LOCK, _dev, _existing, _held, disk_free)
 from portal.predict_parts.runner import (CONVERT_ACQ, CONVERT_MONTAGES, CONV_TONE, LEGACY_LIST_SETTING,
                                          MIN_FREE_DEFAULT_GB, MIN_FREE_SETTING, REGISTER_BACKOFF_MAX_S, STITCH_OUT,
@@ -766,6 +767,39 @@ def routes(ctx) -> list:
             await run_in_threadpool(drop_upload, d, uid)
         return ctx.json({"ok": True})
 
+    # ---- raw from Box (PKD 2026-11-30): list a Box folder; pull a raw upload's files from it (portal-side rclone)
+    async def api_box_list(request: Request):
+        user = ctx.user(request)
+        try:
+            body = await read_body(request, START_MAX_BYTES)
+            if not isinstance(body, dict):
+                raise Refusal("Bad request.", 400)
+            bi = await run_in_threadpool(BOX.config)
+            remote = BOX.check_remote(bi, user, body.get("remote"))
+            pats = lambda k: [str(x) for x in (body.get(k) or []) if isinstance(x, str)][:50]   # noqa: E731
+            return ctx.json(await run_in_threadpool(BOX.list_remote, bi, remote, pats("include"), pats("exclude")))
+        except Refusal as e:
+            return refusal_json(e, user, False)
+
+    async def api_upload_box(request: Request):
+        user, uid = ctx.user(request), request.path_params["uid"]
+        d, meta = await run_in_threadpool(own_upload, request, uid)
+        if d is None:
+            return ctx.json(GONE, 404)
+        async with upload_lock(uid):
+            try:
+                body = await read_body(request, START_MAX_BYTES)
+                if not isinstance(body, dict):
+                    raise Refusal("Bad request.", 400)
+                bi = await run_in_threadpool(BOX.config)
+                remote = BOX.check_remote(bi, user, body.get("remote"))
+                meta = await run_in_threadpool(_read_json, d / UPLOAD_META)
+                st = await run_in_threadpool(BOX.start_pull, bi, d, meta, remote,
+                                             BOX.finish_file(file_problem, skip_raw_file))
+                return ctx.json({"upload": uid, "box": st})
+            except Refusal as e:
+                return refusal_json(e, user, False)
+
     def script(request: Request):
         r = Response(JS, media_type="text/javascript; charset=utf-8")
         r.headers["Cache-Control"] = "no-cache"
@@ -1043,6 +1077,8 @@ def routes(ctx) -> list:
             Route(PREFIX + "/api/upload/{uid}/file", api_upload_file, methods=["POST"]),
             Route(PREFIX + "/api/upload/{uid}/create", api_upload_create, methods=["POST"]),
             Route(PREFIX + "/api/upload/{uid}/cancel", api_upload_cancel, methods=["POST"]),
+            Route(PREFIX + "/api/upload/{uid}/box", api_upload_box, methods=["POST"]),
+            Route(PREFIX + "/api/box/list", api_box_list, methods=["POST"]),
             Route(PREFIX + "/{ps}/", set_page, methods=["GET"]),
             Route(PREFIX + "/{ps}/review", action("review"), methods=["POST"]),
             Route(PREFIX + "/{ps}/results", action("results"), methods=["POST"]),
