@@ -21,8 +21,9 @@ Admin module (CryoEV portal, admin only): people and their key links, health at 
     POST /admin/predict/label    key + label ('' = the default name)
     POST /admin/predict/show     key + hidden=yes|no
     GET  /admin/health           services (tools/services.py status --json, in a subprocess), the GPU computers'
-                                 watchers (<registry>/live/live.json), the backup (last commit of the backup clone,
-                                 the scheduled task's last result)
+                                 watchers (<registry>/live/live.json), the two backups: text state -> git (last
+                                 commit of the backup clone + BACKUP_TASK) and data folder + private state -> cloud
+                                 (tools/backup_bulk.py's last_ok.json, its log's last summary line + BULK_TASK)
     GET  /admin/audit            Recent actions: the last AUDIT_SHOW audit lines (every module), newest first
     GET  /admin/api/people | /admin/api/predict | /admin/api/health | /admin/api/audit     the same as JSON
     GET  /admin/admin.js         the key page's Copy button and the Recent actions filters (a file: no inline script)
@@ -54,6 +55,10 @@ Rules:
     source key). The page rescans the folders (in a worker thread); Predict uses the scan cached for a minute.
   - Health never blocks the event loop (threads), and every source may be missing: "unknown", never an error page.
     Backup clone: env CJ_BACKUP_REPO, else "backup_repo" in <state dir>/admin.json. Task: BACKUP_TASK.
+    Bulk backup state dir: env CJ_BULK_BACKUP_STATE, else "bulk_backup_state" in admin.json, else ~/.cryoev/backup;
+    its log: env CJ_BULK_BACKUP_LOG, else "bulk_backup_log", else ~/.cryoev/logs/backup_bulk.log. Task: BULK_TASK.
+    Only the remote's NAME (before ':') is ever shown, never its path (it holds folder names); a failed summary line
+    from the log is shown with every remote path and local path cut out (redact_line).
 """
 from __future__ import annotations
 
@@ -100,6 +105,10 @@ SERVICES_TIMEOUT_S = 25.0
 GIT = "git"
 SCHTASKS = "schtasks"
 BACKUP_TASK = "cryoai-state-backup"
+BULK_TASK = "cryoev-bulk-backup"
+BULK_STATE = Path.home() / ".cryoev" / "backup"                     # tools/backup_bulk.py --state default
+BULK_LOG = Path.home() / ".cryoev" / "logs" / "backup_bulk.log"     # the scheduled task's >> log
+BULK_LOG_TAIL = 64 * 1024     # bytes of the log read for its last run
 SUBPROC_TIMEOUT_S = 10.0
 HEALTH_TTL_S = 10.0           # one health read serves every request for 10 s
 BACKUP_OLD_S = 36 * 3600      # a daily backup older than this is late
@@ -672,16 +681,21 @@ WATCH_WORD = {"alive": ("Working normally", "ok"), "paused": ("Paused", "warn"),
               "stopped": ("Stopped", "warn"), "unknown": ("Status unknown", "warn")}
 
 
-def backup_repo(cfg) -> Path | None:
-    env = os.environ.get("CJ_BACKUP_REPO")
+def _admin_setting(cfg, env_name, key) -> str | None:
+    """env, else <state dir>/admin.json[key], else None."""
+    env = os.environ.get(env_name)
     if env:
-        return Path(env)
+        return env
     try:
         doc = json.loads((Path(cfg.state_dir) / "admin.json").read_text(encoding="utf-8"))
-        val = _s(_d(doc).get("backup_repo"))
-        return Path(val) if val else None
+        return _s(_d(doc).get(key))
     except (OSError, ValueError):
         return None
+
+
+def backup_repo(cfg) -> Path | None:
+    val = _admin_setting(cfg, "CJ_BACKUP_REPO", "backup_repo")
+    return Path(val) if val else None
 
 
 def backup_commit(cfg, now=None) -> dict:
@@ -726,10 +740,11 @@ def parse_schtasks_csv(text: str) -> dict | None:
             "status": rec.get("Scheduled Task State") or rec.get("Status") or None}
 
 
-def backup_task() -> dict:
+def backup_task(name=None) -> dict:
+    """A scheduled task's last result + next run (BACKUP_TASK by default)."""
     if os.name != "nt":
         return {"found": False, "problem": "Scheduled tasks are only checked on Windows."}
-    code, out, prob = run([SCHTASKS, "/query", "/tn", BACKUP_TASK, "/v", "/fo", "csv"])
+    code, out, prob = run([SCHTASKS, "/query", "/tn", name or BACKUP_TASK, "/v", "/fo", "csv"])
     if prob:
         return {"found": False, "problem": f"Could not ask Windows about the backup task ({prob})."}
     if code != 0:
@@ -741,6 +756,135 @@ def backup_task() -> dict:
     ok = None if res is None else res in ("0", "0x0")
     never = res in ("267011", "0x41303")                 # SCHED_S_TASK_HAS_NOT_RUN
     return {"found": True, **rec, "ok": None if never else ok, "never": never, "problem": None}
+
+
+# ---- data folder + private state -> cloud (tools/backup_bulk.py)
+def bulk_state(cfg) -> Path:
+    val = _admin_setting(cfg, "CJ_BULK_BACKUP_STATE", "bulk_backup_state")
+    return Path(val) if val else BULK_STATE
+
+
+def bulk_log(cfg) -> Path:
+    val = _admin_setting(cfg, "CJ_BULK_BACKUP_LOG", "bulk_backup_log")
+    return Path(val) if val else BULK_LOG
+
+
+def remote_name(dest) -> str | None:
+    """'box:a/b' -> 'box'; a local folder -> 'local folder'. Never any part of the path."""
+    if not isinstance(dest, str) or not dest.strip():
+        return None
+    d = dest.strip()
+    name, sep, _ = d.partition(":")
+    if not sep or re.match(r"[A-Za-z]:[\\/]", d) or not re.fullmatch(r"[A-Za-z][\w.-]{0,39}", name):
+        return "local folder"
+    return name
+
+
+# Each cuts a path to the end of its segment (paths may hold spaces): too much is cut rather than too little.
+_REDACT = ((re.compile(r"(?<![\w])[A-Za-z]:[\\/][^;'\"]*"), "<path>"),                  # C:\... or C:/...
+           (re.compile(r"\\\\[^;'\"]*"), "<path>"),                                         # \\server\share
+           (re.compile(r"(?<![\w:\\/])([A-Za-z][\w.-]{1,39}):(?!//)(?=\S)[^;'\"]*"), r"\1:<path>"),  # remote:path
+           (re.compile(r"(?<![\w:/.<])/(?:[^\s;'\"/]+/)+[^\s;'\"]*"), "<path>"))            # /home/...
+
+
+def redact_line(line, limit=400) -> str:
+    """A log line with remote paths ('box:a/b' -> 'box:<path>') and local paths ('<path>') cut out."""
+    out = str(line)
+    for rx, sub in _REDACT:
+        out = rx.sub(sub, out)
+    return out if len(out) <= limit else out[:limit - 1] + "…"
+
+
+_SUM_RE = re.compile(r"(\d+) errors; (\d+) copy errors; check (\w+)")
+_STAMP_RE = re.compile(r"\b(\d{8}-\d{6})\b")
+
+
+def bulk_last_failure(log: Path, ok_ts) -> dict | None:
+    """The log's last run when it failed after the last good run (ok_ts): {"line": redacted summary, "time"}, else
+    None. A run = the lines after the last '====' header the task's .bat writes; a run still going (no summary yet)
+    or a dry run is None. Time: the summary's YYYYMMDD-HHMMSS stamp (local), else the log's mtime."""
+    try:
+        with open(log, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - BULK_LOG_TAIL))
+            text = f.read().decode("utf-8", "replace")
+        mtime = os.stat(log).st_mtime
+    except OSError:
+        return None
+    lines = [ln.strip() for ln in text.splitlines()]
+    heads = [i for i, ln in enumerate(lines) if ln.startswith("====")]
+    block = lines[heads[-1] + 1:] if heads else lines
+    summary, failed = None, False
+    for ln in reversed(block):
+        if ln.startswith("backup_bulk: FAILED"):
+            summary, failed = ln, True
+            break
+        if ln.startswith("backup_bulk DO "):
+            m = _SUM_RE.search(ln)
+            summary = ln
+            failed = bool(m) and (int(m.group(1)) > 0 or int(m.group(2)) > 0 or m.group(3) != "ok")
+            break
+        if ln.startswith("backup_bulk DRY-RUN"):
+            return None
+    if summary is None and any(ln.startswith("Traceback") for ln in block):
+        summary, failed = next(ln for ln in reversed(block) if ln), True       # a crash: its last line
+    if not failed:
+        return None
+    t = None
+    m = _STAMP_RE.search(summary)
+    if m:
+        try:
+            t = datetime.strptime(m.group(1), "%Y%m%d-%H%M%S").timestamp()
+        except ValueError:
+            t = None
+    t = mtime if t is None else t
+    if ok_ts is not None and t <= ok_ts:
+        return None
+    return {"line": redact_line(summary), "time": datetime.fromtimestamp(t).isoformat(timespec="seconds")}
+
+
+def _int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def bulk_backup(cfg, now=None) -> dict:
+    """tools/backup_bulk.py's last good run (<state>/last_ok.json) and a failed run after it (its log). Schema:
+    {time, age_s, late, files, bytes, manifest, remote, private_included, private_remote, older_copies,
+    last_failure, problem}; remote / private_remote are remote NAMES only. Never-run counts as late."""
+    now = time.time() if now is None else now
+    state = bulk_state(cfg)
+    out = {"time": None, "age_s": None, "late": True, "files": None, "bytes": None, "manifest": None,
+           "remote": None, "private_included": None, "private_remote": None, "older_copies": [],
+           "last_failure": None, "problem": None}
+    doc = None
+    for i in range(3):                                      # last_ok.json is rewritten in place
+        try:
+            doc = json.loads((state / "last_ok.json").read_text(encoding="utf-8"))
+            out["problem"] = None
+            break
+        except FileNotFoundError:
+            out["problem"] = ("No successful run yet." if state.is_dir()
+                              else "No successful run yet (its state folder is not on this computer).")
+            break
+        except (OSError, ValueError):
+            out["problem"] = "The last good run's record could not be read."
+            time.sleep(0.05 * (i + 1))
+    doc = _d(doc)
+    t = parse_time(doc.get("time"))
+    if doc and t is None:
+        out["problem"] = "The last good run's record has no time."
+    if t is not None:
+        age = max(0.0, now - t)
+        moving = doc.get("stale_moving") if isinstance(doc.get("stale_moving"), list) else []
+        out.update({"time": datetime.fromtimestamp(t).isoformat(timespec="seconds"), "age_s": round(age),
+                    "late": age > BACKUP_OLD_S, "files": _int(doc.get("files")), "bytes": _int(doc.get("bytes")),
+                    "manifest": redact_line(Path(_s(doc.get("manifest")) or "").name, 120) or None,
+                    "remote": remote_name(doc.get("dest")),
+                    "private_included": bool(doc.get("private_dest")) if "private_dest" in doc else None,
+                    "private_remote": remote_name(doc.get("private_dest")),
+                    "older_copies": [redact_line(x, 200) for x in moving[:50] if isinstance(x, str)]})
+    out["last_failure"] = bulk_last_failure(bulk_log(cfg), t)
+    return out
 
 
 _health_lock = threading.Lock()
@@ -794,10 +938,12 @@ def disks_bounded(cfg) -> dict:
 
 def _check_health(cfg) -> dict:
     now = time.time()
-    with ThreadPoolExecutor(3) as ex:                    # the subprocesses run side by side
+    with ThreadPoolExecutor(5) as ex:                    # the subprocesses run side by side
         fs = ex.submit(services_status)
         fc = ex.submit(backup_commit, cfg, now)
         ft = ex.submit(backup_task)
+        fb = ex.submit(bulk_backup, cfg, now)
+        fbt = ex.submit(backup_task, BULK_TASK)
         out = {"schema": "cj_admin_health/1", "generated_utc": utc_now(),
                "services": _safe(fs, {"ok": False, "rows": [], "problem": "The service check failed."}),
                "watchers": _safe_call(watchers, getattr(cfg, "registry", None), now,
@@ -805,7 +951,10 @@ def _check_health(cfg) -> dict:
                                                "problem": "The status snapshot could not be read."}),
                "disks": disks_bounded(cfg),
                "backup": {"commit": _safe(fc, {"configured": None, "problem": "Unknown: the check failed."}),
-                          "task": _safe(ft, {"found": False, "problem": "The backup task check failed."})}}
+                          "task": _safe(ft, {"found": False, "problem": "The backup task check failed."}),
+                          "bulk": _safe(fb, {"time": None, "late": None, "last_failure": None,
+                                             "problem": "Unknown: the check failed."}),
+                          "bulk_task": _safe(fbt, {"found": False, "problem": "The backup task check failed."})}}
     return out
 
 
@@ -1127,6 +1276,77 @@ def render_predict(m: dict, tok, msg_html="") -> str:
             f'<h2 class="cj-sec">In the list <span class="cj-admin-n">{len(rows)}</span> '
             f'<span class="cj-mut">· {n_on} offered</span></h2>{table}')
 
+def task_line(t: dict) -> str:
+    """A scheduled task's line: last result (chip), last run, next run, state."""
+    if t.get("found"):
+        if t.get("never"):
+            word, tone = "Not run yet", "off"
+        elif t.get("ok"):
+            word, tone = "Last run OK", "ok"
+        elif t.get("ok") is False:
+            word, tone = f"Last run failed (code {t.get('last_result')})", "warn"
+        else:
+            word, tone = "Unknown", "off"
+        bits = [b for b in (f"last run {t['last_run']}" if t.get("last_run") and not t.get("never") else None,
+                            f"next {t['next_run']}" if t.get("next_run") else None,
+                            (t.get("status") or "").lower() or None) if b]
+        return (f'<li class="cj-admin-line"><b>Daily backup task</b>{chip(word, tone)}<span class="cj-mut '
+                f'cj-admin-meta">{esc(" · ".join(bits))}</span></li>')
+    return (f'<li class="cj-admin-line"><b>Daily backup task</b>{chip("Unknown", "off")}<span class="cj-mut '
+            f'cj-admin-meta">{esc(t.get("problem") or "")}</span></li>')
+
+
+def size_word(n) -> str:
+    if _int(n) is None:
+        return "?"
+    for unit, k in (("TB", 1e12), ("GB", 1e9), ("MB", 1e6), ("kB", 1e3)):
+        if n >= k:
+            return f"{n / k:.1f} {unit}"
+    return f"{n} B"
+
+
+def render_bulk(b: dict, t: dict, now=None) -> str:
+    """The cloud backup's lines: last good run (+ what it holds), a failed run after it, the scheduled task."""
+    extra = ""
+    if b.get("time"):
+        late = bool(b.get("late"))
+        word, tone = ("Late", "warn") if late else ("OK", "ok")
+        bits = [when(parse_time(b["time"]), now)]
+        if _int(b.get("files")) is not None:
+            bits.append(f"{b['files']:,} files")
+        if _int(b.get("bytes")) is not None:
+            bits.append(size_word(b["bytes"]))
+        if b.get("manifest"):
+            bits.append(str(b["manifest"]))
+        if b.get("remote"):
+            bits.append(f"to {b['remote']}")
+        if b.get("private_included"):
+            pr = b.get("private_remote")
+            bits.append(f"private part included (encrypted{', ' + str(pr) if pr else ''})")
+        elif b.get("private_included") is False:
+            bits.append("private part not included")
+        if late:
+            bits.append(f"older than {BACKUP_OLD_S // 3600} h")
+        older = [x for x in b.get("older_copies") or [] if isinstance(x, str)]
+        if older:
+            bits.append(f"{len(older)} file{'s' if len(older) != 1 else ''} kept changing: older copy kept")
+            extra = (f'<details class="cj-admin-meta"><summary class="cj-mut">Files sent as an older copy '
+                     f'({len(older)})</summary><p class="cj-mut cj-wrap">{esc(", ".join(older))}</p></details>')
+        meta = " · ".join(bits)
+    else:
+        word, tone = ("Never", "warn") if b.get("late") is True else ("Unknown", "off")
+        meta = b.get("problem") or ""
+    bl = (f'<li class="cj-admin-line"><b>Last good run</b>{chip(word, tone)}<span class="cj-mut cj-admin-meta">'
+          f'{esc(meta)}</span>{extra}</li>')
+    f = _d(b.get("last_failure"))
+    fl = ""
+    if f.get("line"):
+        fl = (f'<li class="cj-admin-line"><b>Latest run</b>{chip("Failed", "warn")}<span class="cj-mut '
+              f'cj-admin-meta cj-wrap">{esc(when(parse_time(f.get("time")), now))} · last run failed: '
+              f'{esc(f["line"])}</span></li>')
+    return f'<ul class="cj-admin-lines">{bl}{fl}{task_line(t)}</ul>'
+
+
 def render_health(h: dict) -> str:
     now = time.time()
     s = h["services"]
@@ -1192,24 +1412,10 @@ def render_health(h: dict) -> str:
     else:
         cl = (f'<li class="cj-admin-line"><b>Last backup</b>{chip("Unknown", "off")}<span class="cj-mut '
               f'cj-admin-meta">{esc(c.get("problem") or "")}</span></li>')
-    if t.get("found"):
-        if t.get("never"):
-            word, tone = "Not run yet", "off"
-        elif t.get("ok"):
-            word, tone = "Last run OK", "ok"
-        elif t.get("ok") is False:
-            word, tone = f"Last run failed (code {t.get('last_result')})", "warn"
-        else:
-            word, tone = "Unknown", "off"
-        bits = [b for b in (f"last run {t['last_run']}" if t.get("last_run") else None,
-                            f"next {t['next_run']}" if t.get("next_run") else None,
-                            (t.get("status") or "").lower() or None) if b]
-        tl = (f'<li class="cj-admin-line"><b>Daily backup task</b>{chip(word, tone)}<span class="cj-mut '
-              f'cj-admin-meta">{esc(" · ".join(bits))}</span></li>')
-    else:
-        tl = (f'<li class="cj-admin-line"><b>Daily backup task</b>{chip("Unknown", "off")}<span class="cj-mut '
-              f'cj-admin-meta">{esc(t.get("problem") or "")}</span></li>')
-    bak = f'<ul class="cj-admin-lines">{cl}{tl}</ul>'
+    bak = (f'<h3 class="cj-admin-h3">Text state → git (nightly 21:00)</h3>'
+           f'<ul class="cj-admin-lines">{cl}{task_line(t)}</ul>'
+           f'<h3 class="cj-admin-h3">Data folder + private state → cloud (nightly 02:00)</h3>'
+           f'{render_bulk(_d(h["backup"].get("bulk")), _d(h["backup"].get("bulk_task")), now)}')
 
     dk = _d(h.get("disks"))
     dl = []

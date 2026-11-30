@@ -7,6 +7,14 @@ How to add an entry: put it at the top as `## YYYY-MM-DD HH:MM · Short title`, 
 **Components:** line (portal / review page / registry / CLI). When the review page changes, also bump `PAGE_VERSION`
 near the top of annotation/review_tool/index.html.
 
+## 2026-11-30 14:30 · Both backups on the admin Health page
+
+- **Two backup rows:** Admin → Health now shows "Text state → git (nightly 21:00)" (as before) and a new "Data folder + private state → cloud (nightly 02:00)": the last good run (time, age, files, size, manifest name), whether the encrypted private part was included, and the nightly task's last result and next run.
+- **Late and failed runs stand out:** a last good run older than 36 hours, or none at all, shows "Late" / "Never". If the latest run failed after the last good one, its summary line is shown as "last run failed: …".
+- **No folder names:** only the remote's name (for example "box") is shown, never its path; paths in a failed line are cut out. The same data is in /admin/api/health (admin only).
+- **Config:** the state folder is env `CJ_BULK_BACKUP_STATE` or `bulk_backup_state` in the portal's admin.json (default ~/.cryoev/backup).
+- **Components:** portal (admin)
+
 ## 2026-11-20 16:55 · Unnamed swipers on the eVHarmony scoreboard
 
 - **Scoreboard:** players who said yes to counting their answers but set no dating name are now listed as "Anonymous #xxxx" (a short code, the same each refresh, never their id or email). Players who haven't answered the consent question still count only in "others".

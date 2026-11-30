@@ -24,7 +24,7 @@ import threading
 import time
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -76,12 +76,16 @@ class Base(unittest.TestCase):
         cls.bas_key = A.add_key(cls.env.roster, "bas", "basic")
         cls.svc_cfg = cls.env.tmp / "services.json"
         cls.svc_cfg.write_text(json.dumps({"run_dir": str(cls.env.tmp / "run"), "services": []}), encoding="utf-8")
-        cls.saved_env = {k: os.environ.get(k) for k in ("CRYOEV_SERVICES_CONFIG", "CJ_BACKUP_REPO")}
+        cls.saved_env = {k: os.environ.get(k) for k in ("CRYOEV_SERVICES_CONFIG", "CJ_BACKUP_REPO",
+                                                        "CJ_BULK_BACKUP_STATE", "CJ_BULK_BACKUP_LOG")}
         os.environ["CRYOEV_SERVICES_CONFIG"] = str(cls.svc_cfg)
         os.environ.pop("CJ_BACKUP_REPO", None)
+        os.environ["CJ_BULK_BACKUP_STATE"] = str(cls.env.tmp / "bulk_state")      # never the real ones
+        os.environ["CJ_BULK_BACKUP_LOG"] = str(cls.env.tmp / "bulk_logs" / "backup_bulk.log")
         cls.saved_mod = {k: getattr(ADM, k) for k in ("SERVICES_SCRIPT", "GIT", "SCHTASKS", "BACKUP_TASK",
-                                                      "HEALTH_TTL_S", "tailnet_base")}
+                                                      "BULK_TASK", "HEALTH_TTL_S", "tailnet_base")}
         ADM.BACKUP_TASK = "cj-test-no-such-task-c1"
+        ADM.BULK_TASK = "cj-test-no-such-task-c2"
         ADM.HEALTH_TTL_S = 0
         ADM.tailnet_base = lambda: None                  # never this PC's real tailnet name in a test page
         cls.p = T.Portal(cls.env.config())
@@ -608,6 +612,183 @@ class Health(Base):
         self.assertLess(time.monotonic() - t0, 1.5)
         th.join(30)
         self.assertEqual(box["r"][0], 200)
+
+
+SECRET_BITS = ("Secret Lab Folder", "Hidden Private", "Cryo data", "Someone")
+BULK_KEYS = {"time", "age_s", "late", "files", "bytes", "manifest", "remote", "private_included", "private_remote",
+             "older_copies", "last_failure", "problem"}
+
+
+def ok_line(stamp, copy_errors=0, check="ok") -> str:
+    return (f"backup_bulk DO {stamp}: uploaded 12 files 0.004 GB (text 4, bulk 8); manifest MANIFEST_{stamp}.sha1 "
+            f"1234 files 52.100 GB; staged 40 (2 changed, 0 moving); 3 bulk too young; 5 excluded; 0 errors; "
+            f"{copy_errors} copy errors; check {check}; private: staged 9 (1 changed), uploaded 1 files 0.01 MB; "
+            f"4 excluded; 0 copy errors; cryptcheck ok; 95s")
+
+
+class BulkBackup(Base):
+    """The cloud backup row: a fake last_ok.json (fresh / late / missing) and a fake task log (failed after the
+    last good run, older failure, run in progress, dry run). Remote paths must never reach the page or JSON."""
+
+    def setUp(self):
+        ADM._health_cache.clear()
+        self.addCleanup(setattr, ADM, "SCHTASKS", ADM.SCHTASKS)
+        ADM.SCHTASKS = "cj-no-such-schtasks-c1"
+        self.state = Path(os.environ["CJ_BULK_BACKUP_STATE"])
+        self.log = Path(os.environ["CJ_BULK_BACKUP_LOG"])
+        for p in (self.state, self.log.parent):
+            shutil.rmtree(p, ignore_errors=True)
+            self.addCleanup(shutil.rmtree, p, True)
+
+    def write_ok(self, hours_ago, **kw) -> datetime:
+        t = (datetime.now() - timedelta(hours=hours_ago)).replace(microsecond=0)
+        stamp = t.strftime("%Y%m%d-%H%M%S")
+        doc = {"time": t.isoformat(timespec="seconds"), "files": 1234, "bytes": 52_100_000_000,
+               "manifest": f"MANIFEST_{stamp}.sha1", "dest": "box:Secret Lab Folder/Cryo data",
+               "stale_moving": [], "private_dest": "boxcrypt:Hidden Private/state"}
+        doc.update(kw)
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "last_ok.json").write_text(json.dumps(doc), encoding="utf-8")
+        return t
+
+    def write_log(self, *runs):
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        text = "".join(f"==== Mon 11/30/2026 {i}:00:00.00\r\n" + "".join(ln + "\r\n" for ln in run)
+                       for i, run in enumerate(runs))
+        self.log.write_bytes(text.encode("utf-8"))
+
+    def health(self):
+        ADM._health_cache.clear()
+        st, _, body = self.get("/admin/api/health")
+        self.assertEqual(st, 200)
+        page = self.get("/admin/health")
+        self.assertEqual(page[0], 200)
+        text = body.decode() + page[2].decode()
+        for bit in SECRET_BITS:
+            self.assertNotIn(bit, text, "a remote / local path leaked")
+        return json.loads(body), html.unescape(page[2].decode())
+
+    def test_json_shape(self):
+        h, page = self.health()
+        self.assertEqual(set(h["backup"]), {"commit", "task", "bulk", "bulk_task"})
+        self.assertEqual(set(h["backup"]["bulk"]), BULK_KEYS)
+        self.assertFalse(h["backup"]["bulk_task"]["found"])
+        self.assertIn("Text state → git (nightly 21:00)", page)
+        self.assertIn("Data folder + private state → cloud (nightly 02:00)", page)
+
+    def test_missing_is_never_and_late(self):
+        b, page = self.health()
+        b = b["backup"]["bulk"]
+        self.assertIsNone(b["time"])
+        self.assertTrue(b["late"])
+        self.assertIn("not on this computer", b["problem"])
+        self.assertIn("Never", page)
+        self.state.mkdir(parents=True)
+        b, _ = self.health()
+        self.assertEqual(b["backup"]["bulk"]["problem"], "No successful run yet.")
+
+    def test_fresh(self):
+        t = self.write_ok(2, stale_moving=["review/<img src=x>.json"])
+        self.write_log([ok_line(t.strftime("%Y%m%d-%H%M%S"))])
+        h, page = self.health()
+        b = h["backup"]["bulk"]
+        self.assertEqual((b["late"], b["files"], b["bytes"], b["remote"], b["private_included"], b["private_remote"]),
+                         (False, 1234, 52_100_000_000, "box", True, "boxcrypt"))
+        self.assertEqual(b["manifest"], f"MANIFEST_{t.strftime('%Y%m%d-%H%M%S')}.sha1")
+        self.assertEqual(datetime.fromisoformat(b["time"]), t)
+        self.assertIsNone(b["last_failure"])
+        self.assertEqual(b["older_copies"], ["review/<img src=x>.json"])
+        self.assertIn("1,234 files · 52.1 GB", page)
+        self.assertIn("to box", page)
+        self.assertIn("private part included (encrypted, boxcrypt)", page)
+        self.assertNotIn("<img src=x>", self.get("/admin/health")[2].decode())         # escaped
+        self.assertNotIn("last run failed", page)
+
+    def test_late(self):
+        self.write_ok(40, private_dest=None)
+        b, page = self.health()
+        b = b["backup"]["bulk"]
+        self.assertTrue(b["late"])
+        self.assertFalse(b["private_included"])
+        self.assertIn("Late", page)
+        self.assertIn("older than 36 h", page)
+        self.assertIn("private part not included", page)
+
+    def test_failed_after_ok(self):
+        t = self.write_ok(26)
+        good = ok_line(t.strftime("%Y%m%d-%H%M%S"))
+        # control: the log's last run is the good one -> no failure
+        self.write_log([good])
+        self.assertIsNone(self.health()[0]["backup"]["bulk"]["last_failure"])
+        # a crash after it (no stamp: the log's mtime is newer than last_ok)
+        self.write_log([good], ["backup_bulk: FAILED another backup_bulk run holds "
+                                "C:\\Users\\Someone\\Secret Lab Folder\\run.lock"])
+        h, page = self.health()
+        f = h["backup"]["bulk"]["last_failure"]
+        self.assertTrue(f["line"].startswith("backup_bulk: FAILED another backup_bulk run holds <path>"), f)
+        self.assertIn("last run failed: backup_bulk: FAILED", page)
+        self.assertEqual(h["backup"]["bulk"]["remote"], "box")                     # last good run still shown
+        # a finished run with copy errors, stamped after last_ok; a remote path in it is cut to its name
+        later = (t + timedelta(hours=24)).strftime("%Y%m%d-%H%M%S")
+        self.write_log([good], [ok_line(later, copy_errors=2, check="FAILED"),
+                                "  CHECK checksum FAILED box:Secret Lab Folder/Cryo data/x"])
+        f = self.health()[0]["backup"]["bulk"]["last_failure"]
+        self.assertIn("2 copy errors; check FAILED", f["line"])
+        self.assertTrue(f["time"].startswith(later[:4]))
+        # a remote path in a failed line becomes "<name>:<path>"
+        self.write_log([good], ["backup_bulk: FAILED private dest boxcrypt:Hidden Private/state is not crypt"])
+        self.assertIn("boxcrypt:<path>", self.health()[0]["backup"]["bulk"]["last_failure"]["line"])
+        # a failure OLDER than last_ok (stamped before it) is not shown
+        older = (t - timedelta(hours=24)).strftime("%Y%m%d-%H%M%S")
+        self.write_log([ok_line(older, copy_errors=1)])
+        self.assertIsNone(self.health()[0]["backup"]["bulk"]["last_failure"])
+        # a run still going (header, no summary) and a dry run are not failures
+        self.write_log([good], ["  some progress"])
+        self.assertIsNone(self.health()[0]["backup"]["bulk"]["last_failure"])
+        self.write_log([good], [ok_line(later, copy_errors=3).replace(" DO ", " DRY-RUN ")])
+        self.assertIsNone(self.health()[0]["backup"]["bulk"]["last_failure"])
+        # a traceback (crash outside the tool's own handler) counts
+        self.write_log([good], ["Traceback (most recent call last):", '  File "x.py", line 1',
+                                "KeyError: 'dest'"])
+        self.assertEqual(self.health()[0]["backup"]["bulk"]["last_failure"]["line"], "KeyError: 'dest'")
+
+    def test_never_run_but_failed(self):
+        self.write_log(["backup_bulk: FAILED rclone listremotes failed: boom"])
+        b = self.health()[0]["backup"]["bulk"]
+        self.assertIsNone(b["time"])
+        self.assertTrue(b["late"])
+        self.assertIn("rclone listremotes failed", b["last_failure"]["line"])
+
+    def test_config_from_admin_json(self):
+        alt = self.env.tmp / "bulk_alt"
+        alt.mkdir(exist_ok=True)
+        self.addCleanup(shutil.rmtree, alt, True)
+        cfg = self.env.config()
+        aj = Path(cfg.state_dir) / "admin.json"
+        aj.write_text(json.dumps({"bulk_backup_state": str(alt)}), encoding="utf-8")
+        self.addCleanup(aj.unlink, True)
+        self.assertEqual(ADM.bulk_state(cfg), self.state)                       # env wins
+        saved = os.environ.pop("CJ_BULK_BACKUP_STATE")
+        self.addCleanup(os.environ.__setitem__, "CJ_BULK_BACKUP_STATE", saved)
+        self.assertEqual(ADM.bulk_state(cfg), alt)
+        aj.unlink()
+        self.assertEqual(ADM.bulk_state(cfg), ADM.BULK_STATE)                   # the default
+
+    def test_remote_name_and_redact(self):
+        self.assertEqual(ADM.remote_name("box:Secret Lab Folder/x"), "box")
+        self.assertEqual(ADM.remote_name("C:\\backup\\x"), "local folder")
+        self.assertEqual(ADM.remote_name("\\\\nas\\share"), "local folder")
+        self.assertIsNone(ADM.remote_name(None))
+        for line in ("x C:\\Users\\Someone\\Secret Lab Folder\\a.txt", "x \\\\nas\\Secret Lab Folder\\a",
+                     "x /home/Someone/Secret Lab Folder/a", "x box:Secret Lab Folder/a; y"):
+            out = ADM.redact_line(line)
+            self.assertNotIn("Secret", out, line)
+            self.assertNotIn("Someone", out, line)
+        self.assertEqual(ADM.redact_line("x box:Secret Lab Folder/a; y"), "x box:<path>; y")
+
+    def test_admin_only(self):
+        for role in ("advanced", "basic"):
+            self.assertNotEqual(self.get("/admin/api/health", role=role)[0], 200, role)
 
 
 WRITER = """
