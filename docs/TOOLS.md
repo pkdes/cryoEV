@@ -57,6 +57,23 @@ Here `backup_state.bat` contains `"<python.exe>" "<repo>\tools\backup_state.py" 
 ### Conversion state in the text backup
 `INCLUDE` also lists, under `predict/raw_tiles/<cid>/`: `convert.json`, `status.json`, `session.json`, `acquisition.json`, `mirror.json`, `montages/layout.json`, `montages/stitch.json`, `gallery/**/*.jsonl` and `input/sample_key.csv` (exempted from the `*key*` name rule, since it is a lab table, not a secret). Tiles, montage and gallery images, `*.html`, raw uploads and any other file stay out. Paths are relative to `--source`, so **if `CJ_RAW_ROOT` ever moves outside `--source`, these files are silently missed**: point `--source` at a parent of it or add a second run.
 
+## Bulk backup to Box: `tools/backup_bulk.py`
+
+Backs up the whole laptop data folder (images, zips, weights and text state) to an rclone remote. **Dry run unless `--do`.**
+
+```
+python tools/backup_bulk.py [--source <laptop data dir>] [--dest <remote:path>] [--rclone <exe>]   # dry run
+python tools/backup_bulk.py --do                                                                    # real upload
+```
+
+- **Config:** `--dest`, `--rclone` and `--source` default from the private `~/.cryoev/backup_bulk.json` (`{"dest": ..., "rclone": ..., "source": ...}`), which the tool only reads. With no config, `--dest` is required. Remote folder names never go in the repo.
+- **Text** (`TEXT_EXT`: json, jsonl, js, csv, txt, log, html, ...) can be rewritten or appended at any moment. It is never opened with `open()`, and rclone never reads it from the source. Each file is read twice with `jobs.common.read_shared` into `~/.cryoev/backup/stage/<relpath>`. The two reads must match. Append-only logs (`APPEND`) are cut at the last newline and only need to be a prefix of the second read. A file that keeps changing is reported as `moving`: the last staged copy is kept and the file is retried next night. Staged files are uploaded with `--checksum`.
+- **Bulk** (everything else) is write-once. rclone uploads it directly from the source, but only files older than `--min-age-min` (default 60). Younger files wait for the next night.
+- **Never uploaded:** `*.lock`, `*.tmp`, `*.part`, `.building_*`, `.old_*`, `.pull_tmp*`, `.meta_locks/`, `registry/live/**`, `registry/cache/**`, `__pycache__/`, and secrets (`.review_key`, `*key*` except `sample_key.csv`, `token*`).
+- **Box only grows:** rclone runs only with the verbs in `ALLOWED_VERBS` (copy, copyto, checksum, ...). `sync`, `move`, `delete` and `purge` are refused, and so are `--delete*`/`--remove*` flags. Every copy uses `--backup-dir <dest>_versions/<YYYYMMDD>` (a sibling of dest) and `--tpslimit 8`. One run at a time: `~/.cryoev/backup/run.lock`.
+- **Verified:** the run writes `~/.cryoev/backup/MANIFEST_<date>.sha1` (`sha1  relpath`) and `.tsv` (relpath, size, sha1) and uploads both to `<dest>/_manifests/`. Then `rclone checksum sha1 <manifest> <dest> --one-way` compares Box's server-side SHA-1 with the manifest; live files are not read again. Only a fully passing `--do` run writes `~/.cryoev/backup/last_ok.json` (`time, files, bytes, manifest, dest`). Exit 0 = ok, 1 = any failure. The last stdout line is a one-line summary for a log.
+- **Known limit:** on local NTFS, an `os.replace` onto a file that any process holds open fails, even when that process opened it with delete sharing. Each read holds the file for about 0.1 ms, so a writer that does not retry can still collide in that window. The review server's edit PUT is one such writer.
+
 ## Nightly conversion mirror: `tools/mirror_conversions.py`
 Copies each **finished** conversion (`status.json` state `done`) from `<raw_tiles>` to the desktop share ("queue-share"), verified, and never deletes anything there:
 

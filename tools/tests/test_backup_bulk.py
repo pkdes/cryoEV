@@ -1,0 +1,277 @@
+"""tools/backup_bulk.py on temp roots only, with a plain local folder standing in for the Box remote.
+
+Known answers: secrets/locks/temp files never reach the remote; a staged file survives a writer doing os.replace on
+it in a loop (and the writer never fails); refused rclone verbs never run; a changed file's old copy lands in
+<dest>_versions/<day>; the manifest matches the remote; last_ok.json only after a passing run; a dry run writes
+nothing to the remote. Needs rclone ($CRYOEV_RCLONE, ~/Desktop/rclone/rclone.exe or PATH); skips without it.
+"""
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools"))
+import backup_bulk as B  # noqa: E402
+
+RCLONE = B.find_rclone()
+HAVE_RCLONE = shutil.which(RCLONE) is not None or Path(RCLONE).is_file()
+
+FILES = {
+    "registry/registry.jsonl": b'{"id": 1}\n{"id": 2}\n',
+    "review/pkg1/edits/img_a.png.json": b'{"edit": {}}',
+    "review/pkg1/data.js": b"window.DATA = {};\n",
+    "review/pkg1/edits/_attr_log.jsonl": b'{"a": 1}\n',
+    "review/pkg1/img_a.png": b"\x89PNG" + bytes(range(256)) * 40,
+    "predict/raw_tiles/c1/input/sample_key.csv": b"grid,sample\nA,1\n",
+    "job_bundles/ds_x.zip": b"PK" + os.urandom(5000),
+}
+SECRETS = {
+    "review/pkg1/.review_key": b"SECRETVALUE",
+    "inference_checks/x/review/token.txt": b"tok",
+    "registry/api_key.json": b"{}",
+    "registry/.registry.lock": b"",
+    "registry/live/live.json": b"{}",
+    "registry/cache/parse.json": b"{}",
+    "review/pkg1/edits/img_b.json.tmp": b"{}",
+    "job_bundles/big.zip.part": b"xx",
+    "labels/.meta_locks/a.json": b"{}",
+    "labels/.building_lv_2/x.json": b"{}",
+    "tools/__pycache__/m.pyc": b"x",
+}
+
+
+def make_tree(root, files):
+    for rel, data in files.items():
+        p = Path(root) / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    old = time.time() - 3 * 3600
+    for rel in files:
+        os.utime(Path(root) / rel, (old, old))
+
+
+def tree(root):
+    root = Path(root)
+    if not root.exists():
+        return {}
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+class Classify(unittest.TestCase):
+    def test_secrets_and_temp_excluded(self):
+        for rel in SECRETS:
+            self.assertEqual(B.classify(rel), "excluded", rel)
+
+    def test_kinds(self):
+        self.assertEqual(B.classify("predict/raw_tiles/c1/input/sample_key.csv"), "text")
+        self.assertEqual(B.classify("review/pkg1/edits/x.json"), "text")
+        self.assertEqual(B.classify("review/pkg1/data.js"), "text")
+        self.assertEqual(B.classify("review/pkg1/img.png"), "bulk")
+        self.assertEqual(B.classify("job_bundles/ds.zip"), "bulk")
+        self.assertTrue(B.is_append("review/p/edits/_attr_log.jsonl"))
+        self.assertTrue(B.is_append("jobs/apply_runs.jsonl"))
+        self.assertFalse(B.is_append("review/p/edits/a.json"))
+
+
+class Staging(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bkb_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_append_log_cut_at_last_newline(self):
+        p = self.tmp / "a.jsonl"
+        p.write_bytes(b'{"a":1}\n{"b":')
+        self.assertEqual(B.stable_read(p, append=True), b'{"a":1}\n')
+
+    def test_moving_file_reported_and_old_copy_kept(self):
+        src, st = self.tmp / "src", self.tmp / "stage"
+        make_tree(src, {"edits/a.json": b"v1"})
+        B.stage(src, {"edits/a.json": (2, 0)}, st)
+        n = iter(range(1000))
+        with mock.patch.object(B, "read_shared", side_effect=lambda p: f"v{next(n)}".encode()):
+            res = B.stage(src, {"edits/a.json": (2, 0)}, st)
+        self.assertEqual(res["moving"], ["edits/a.json"])
+        self.assertEqual((st / "edits/a.json").read_bytes(), b"v1")
+
+    def test_uses_read_shared_only(self):
+        src, st = self.tmp / "src", self.tmp / "stage"
+        make_tree(src, {"edits/a.json": b"v1"})
+        real_open = open
+
+        def guarded(f, *a, **k):
+            if str(src) in str(f):
+                raise AssertionError(f"plain open() on a source file: {f}")
+            return real_open(f, *a, **k)
+        with mock.patch("builtins.open", guarded):
+            res = B.stage(src, {"edits/a.json": (2, 0)}, st)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual((st / "edits/a.json").read_bytes(), b"v1")
+
+    @unittest.skipUnless(os.name == "nt", "delete-sharing semantics are Windows-only")
+    def test_concurrent_os_replace_never_fails(self):
+        """Staging never errors and every staged copy is a whole version while a writer os.replace-s the file in a
+        loop. Known limit (measured): on a local NTFS file, MoveFileEx onto a target that ANY handle holds open
+        fails with PermissionError even with delete sharing, so a writer must retry briefly; one that retries
+        10 x 10 ms never fails. read_shared holds the handle ~0.1 ms per read."""
+        src, st = self.tmp / "src", self.tmp / "stage"
+        target = src / "edits" / "a.json"
+        target.parent.mkdir(parents=True)
+        versions = [json.dumps({"v": i, "pad": "x" * 20000}).encode() for i in range(5)]
+        target.write_bytes(versions[0])
+        stop, failures, writes = threading.Event(), [], [0]
+
+        def writer():
+            i = 0
+            while not stop.is_set():
+                tmp = target.with_suffix(".tmp")
+                tmp.write_bytes(versions[i % 5])
+                for _ in range(10):
+                    try:
+                        os.replace(tmp, target)
+                        writes[0] += 1
+                        break
+                    except PermissionError:
+                        time.sleep(0.01)
+                else:
+                    failures.append(i)
+                i += 1
+        th = threading.Thread(target=writer)
+        th.start()
+        seen = []
+        try:
+            t_end = time.time() + 3
+            while time.time() < t_end:
+                res = B.stage(src, {"edits/a.json": (0, 0)}, st)
+                self.assertEqual(res["errors"], [])
+                if (st / "edits/a.json").is_file():
+                    seen.append((st / "edits/a.json").read_bytes())
+        finally:
+            stop.set()
+            th.join()
+        self.assertEqual(failures, [], "writer's os.replace failed while staging")
+        self.assertGreater(writes[0], 20)
+        self.assertTrue(seen)
+        self.assertTrue(all(s in versions for s in seen), "a staged copy is not a whole version")
+
+
+class Refusals(unittest.TestCase):
+    def test_refused_verbs_never_run(self):
+        with mock.patch.object(B.subprocess, "run") as run:
+            for verb in ("sync", "move", "moveto", "delete", "deletefile", "purge", "rmdir", "rmdirs", "cleanup",
+                         "dedupe", "bisync"):
+                with self.assertRaises(B.Refused):
+                    B.rclone("rclone", verb, "a", "b")
+            with self.assertRaises(B.Refused):
+                B.rclone("rclone", "copy", "a", "b", "--delete-after")
+            run.assert_not_called()
+
+
+@unittest.skipUnless(HAVE_RCLONE, "rclone not found")
+class EndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bkb_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.src, self.state = self.tmp / "CryoAI-laptop", self.tmp / "state"
+        self.dest = str(self.tmp / "remote" / "CryoAI-laptop")
+        make_tree(self.src, {**FILES, **SECRETS})
+
+    def go(self, do, day="20261201", **kw):
+        out = io.StringIO()
+        rc = B.run(self.src, self.dest, RCLONE, do=do, state=self.state, now=datetime.strptime(day, "%Y%m%d"),
+                   out=lambda s: print(s, file=out), **kw)
+        return rc, out.getvalue()
+
+    def test_dry_run_writes_nothing_to_dest(self):
+        before = tree(self.src)
+        rc, out = self.go(do=False)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(Path(self.dest).exists())
+        self.assertFalse((self.tmp / "remote").exists() and any((self.tmp / "remote").iterdir()))
+        self.assertFalse((self.state / "last_ok.json").exists())
+        self.assertIn(f"would upload {len(FILES)} files", out)
+        self.assertEqual(tree(self.src), before, "dry run touched the source")
+        self.assertTrue((self.state / "MANIFEST_20261201.sha1").is_file())
+
+    def test_do_uploads_all_but_secrets_with_manifest_and_check(self):
+        before = tree(self.src)
+        rc, out = self.go(do=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("checksum ok", out)
+        got = tree(self.dest)
+        for rel, data in FILES.items():
+            self.assertEqual(got.get(rel), data, rel)
+        for rel in SECRETS:
+            self.assertNotIn(rel, got, f"excluded file uploaded: {rel}")
+        self.assertFalse(any(b"SECRETVALUE" in v for v in got.values()))
+        man = got[f"{B.MANIFEST_DIR}/MANIFEST_20261201.sha1"].decode().splitlines()
+        self.assertEqual(len(man), len(FILES))
+        for line in man:
+            digest, rel = line.split("  ", 1)
+            self.assertEqual(hashlib.sha1(FILES[rel]).hexdigest(), digest)
+        ok = json.loads((self.state / "last_ok.json").read_text())
+        self.assertEqual((ok["files"], ok["dest"]), (len(FILES), self.dest))
+        self.assertEqual(tree(self.src), before, "run touched the source")
+        self.assertFalse(any(self.state.glob("files_*.txt")))
+
+    def test_changed_file_old_copy_goes_to_versions(self):
+        self.assertEqual(self.go(do=True)[0], 0)
+        rel = "review/pkg1/edits/img_a.png.json"
+        (self.src / rel).write_bytes(b'{"edit": {"new": 1}}')
+        rc, out = self.go(do=True, day="20261202")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(Path(self.dest, rel).read_bytes(), b'{"edit": {"new": 1}}')
+        ver = Path(self.dest + "_versions", "20261202", rel)
+        self.assertEqual(ver.read_bytes(), FILES[rel])
+        self.assertFalse(Path(self.dest, "_versions").exists(), "versions must be a sibling, not inside dest")
+        self.assertIn("uploaded 1 files", out)
+
+    def test_last_ok_only_on_success(self):
+        real = B.rclone
+
+        def failing_check(exe, verb, *a, **k):
+            if verb == "checksum":
+                return subprocess.CompletedProcess([], 1, "", "ERROR : x: files differ")
+            return real(exe, verb, *a, **k)
+        with mock.patch.object(B, "rclone", failing_check):
+            rc, out = self.go(do=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("checksum failed", out)
+        self.assertFalse((self.state / "last_ok.json").exists())
+
+    def test_young_bulk_file_waits(self):
+        p = self.src / "review/pkg1/new.png"
+        p.write_bytes(b"fresh")
+        rc, out = self.go(do=True)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(Path(self.dest, "review/pkg1/new.png").exists())
+        self.assertIn("1 bulk too young", out)
+
+    def test_second_run_with_nothing_changed_uploads_nothing(self):
+        self.assertEqual(self.go(do=True)[0], 0)
+        rc, out = self.go(do=True, day="20261202")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("uploaded 0 files", out)
+
+    def test_run_lock_blocks_second_run(self):
+        self.state.mkdir(parents=True)
+        held = B.acquire_lock(self.state / "run.lock")
+        try:
+            with self.assertRaises(RuntimeError):
+                self.go(do=False)
+        finally:
+            held.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
