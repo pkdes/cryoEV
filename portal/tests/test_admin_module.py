@@ -77,9 +77,10 @@ class Base(unittest.TestCase):
         cls.svc_cfg = cls.env.tmp / "services.json"
         cls.svc_cfg.write_text(json.dumps({"run_dir": str(cls.env.tmp / "run"), "services": []}), encoding="utf-8")
         cls.saved_env = {k: os.environ.get(k) for k in ("CRYOEV_SERVICES_CONFIG", "CJ_BACKUP_REPO",
-                                                        "CJ_BULK_BACKUP_STATE", "CJ_BULK_BACKUP_LOG")}
+                                                        "CJ_BULK_BACKUP_STATE", "CJ_BULK_BACKUP_LOG", "CJ_BACKUP_LOG")}
         os.environ["CRYOEV_SERVICES_CONFIG"] = str(cls.svc_cfg)
         os.environ.pop("CJ_BACKUP_REPO", None)
+        os.environ.pop("CJ_BACKUP_LOG", None)
         os.environ["CJ_BULK_BACKUP_STATE"] = str(cls.env.tmp / "bulk_state")      # never the real ones
         os.environ["CJ_BULK_BACKUP_LOG"] = str(cls.env.tmp / "bulk_logs" / "backup_bulk.log")
         cls.saved_mod = {k: getattr(ADM, k) for k in ("SERVICES_SCRIPT", "GIT", "SCHTASKS", "BACKUP_TASK",
@@ -789,6 +790,92 @@ class BulkBackup(Base):
     def test_admin_only(self):
         for role in ("advanced", "basic"):
             self.assertNotEqual(self.get("/admin/api/health", role=role)[0], 200, role)
+
+
+class TextBackupLog(Base):
+    """The git row from backup_state.log: a no-change run is a good run; a failed block after it shows; a missing
+    log falls back to the clone's last commit time (the control: a fixed 2026-11-04 commit, always late)."""
+
+    def setUp(self):
+        ADM._health_cache.clear()
+        self.addCleanup(setattr, ADM, "SCHTASKS", ADM.SCHTASKS)
+        ADM.SCHTASKS = "cj-no-such-schtasks-c1"
+        d = Path(tempfile.mkdtemp(dir=self.env.tmp))
+        self.addCleanup(shutil.rmtree, d, True)
+        os.environ["CJ_BACKUP_REPO"] = str(git_repo_with_commit(d, "2026-11-04T10:00:00+00:00"))
+        self.log = d / "backup_state.log"
+        os.environ["CJ_BACKUP_LOG"] = str(self.log)
+        self.addCleanup(os.environ.pop, "CJ_BACKUP_REPO", None)
+        self.addCleanup(os.environ.pop, "CJ_BACKUP_LOG", None)
+
+    def write(self, *blocks):
+        """blocks: (hours_ago, [lines])"""
+        text = ""
+        for h, lines in blocks:
+            t = datetime.now() - timedelta(hours=h)
+            text += f"==== {t:%a %m/%d/%Y %H:%M:%S}.42 \r\n" + "".join(ln + "\r\n" for ln in lines)
+        self.log.write_bytes(text.encode("utf-8"))
+
+    def health(self):
+        ADM._health_cache.clear()
+        st, _, body = self.get("/admin/api/health")
+        self.assertEqual(st, 200)
+        page = self.get("/admin/health")[2].decode()
+        for bit in SECRET_BITS:
+            self.assertNotIn(bit, body.decode() + page)
+        return json.loads(body)["backup"]["commit"], html.unescape(page)
+
+    def test_no_change_run_is_ok_not_late(self):
+        self.write((50, ["backup_state: 791 files 45.69 MB, 1 changed, committed 021ab88, pushed"]),
+                   (2, ["backup_state: 791 files 45.69 MB, 0 changed, no changes (HEAD 021ab88), pushed"]))
+        c, page = self.health()
+        self.assertEqual((c["source"], c["late"], c["what"], c["sha"]), ("log", False, "no changes", "021ab88"))
+        self.assertIsNone(c["last_failure"])
+        self.assertIn("no changes since 2026-11-04", page)
+        self.assertNotIn("Late", page.split("Text state")[1].split("Data folder")[0])
+        self.write((2, ["backup_state: 791 files 45.69 MB, 3 changed, committed abc1234, pushed"]))
+        c, page = self.health()
+        self.assertEqual((c["what"], c["sha"]), ("committed", "abc1234"))
+        self.assertIn("committed abc1234", page)
+
+    def test_old_good_run_is_late(self):
+        self.write((40, ["backup_state: 791 files 45.69 MB, 0 changed, no changes (HEAD 021ab88), pushed"]))
+        c, _ = self.health()
+        self.assertTrue(c["late"])
+
+    def test_failed_after_good(self):
+        self.write((26, ["backup_state: 791 files 45.69 MB, 0 changed, no changes (HEAD 021ab88), pushed"]),
+                   (2, ["backup_state: FAILED push failed: C:\\Users\\Someone\\Secret Lab Folder denied"]))
+        c, page = self.health()
+        self.assertFalse(c["late"])
+        self.assertTrue(c["last_failure"]["line"].startswith("backup_state: FAILED push failed: <path>"))
+        self.assertIn("last run failed: backup_state: FAILED", page)
+        # control: a failure BEFORE the good run is not shown
+        self.write((26, ["backup_state: FAILED x"]),
+                   (2, ["backup_state: 791 files 45.69 MB, 0 changed, no changes (HEAD 021ab88), pushed"]))
+        self.assertIsNone(self.health()[0]["last_failure"])
+
+    def test_task_code_after_good_run(self):
+        good = datetime.now() - timedelta(hours=26)
+        c = {"source": "log", "time": good.isoformat(timespec="seconds"), "last_failure": None}
+        same = {"ok": False, "last_result": "1", "last_run": f"{good:%m/%d/%Y %I:%M:%S %p}"}
+        ADM.merge_task_failure(c, same)
+        self.assertIsNone(c["last_failure"])
+        self.assertTrue(same["backup_ok_same_run"])
+        later = {"ok": False, "last_result": "1",
+                 "last_run": f"{datetime.now() - timedelta(hours=2):%m/%d/%Y %I:%M:%S %p}"}
+        ADM.merge_task_failure(c, later)
+        self.assertIn("code 1", c["last_failure"]["line"])
+
+    def test_missing_log_falls_back(self):
+        c, page = self.health()                                   # the log file was never written
+        self.assertEqual(c["source"], "commit")
+        self.assertTrue(c["late"])
+        self.assertTrue(c["log_problem"])
+        self.assertIn("2026-11-04", page)
+        os.environ.pop("CJ_BACKUP_LOG")                           # unset: the old logic, no log problem
+        c, _ = self.health()
+        self.assertEqual((c["source"], c["log_problem"]), ("commit", None))
 
 
 WRITER = """

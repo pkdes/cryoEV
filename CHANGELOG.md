@@ -12,7 +12,8 @@ near the top of annotation/review_tool/index.html.
 - **Two backup rows:** Admin → Health now shows "Text state → git (nightly 21:00)" (as before) and a new "Data folder + private state → cloud (nightly 02:00)": the last good run (time, age, files, size, manifest name), whether the encrypted private part was included, and the nightly task's last result and next run.
 - **Late and failed runs stand out:** a last good run older than 36 hours, or none at all, shows "Late" / "Never". If the latest run failed after the last good one, its summary line is shown as "last run failed: …".
 - **No folder names:** only the remote's name (for example "box") is shown, never its path; paths in a failed line are cut out. The same data is in /admin/api/health (admin only).
-- **Config:** the state folder is env `CJ_BULK_BACKUP_STATE` or `bulk_backup_state` in the portal's admin.json (default ~/.cryoev/backup).
+- **Git row reads its log:** with the text backup's log configured, its last good run is the newest run that pushed, so a night with nothing to commit counts as OK ("no changes since …" or "committed <sha>"). A failed run after it shows as failed. Without the log it falls back to the last commit time.
+- **Config:** env `CJ_BULK_BACKUP_STATE` or `bulk_backup_state` in the portal's admin.json for the cloud state folder (default ~/.cryoev/backup); `CJ_BACKUP_LOG` or `backup_log` for the text backup's log.
 - **Components:** portal (admin)
 
 ## 2026-11-20 16:55 · Unnamed swipers on the eVHarmony scoreboard

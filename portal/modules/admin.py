@@ -54,7 +54,9 @@ Rules:
     OS lock, atomic write); one audit line per change (predict_source_renamed / _hidden / _shown, target = the
     source key). The page rescans the folders (in a worker thread); Predict uses the scan cached for a minute.
   - Health never blocks the event loop (threads), and every source may be missing: "unknown", never an error page.
-    Backup clone: env CJ_BACKUP_REPO, else "backup_repo" in <state dir>/admin.json. Task: BACKUP_TASK.
+    Backup clone: env CJ_BACKUP_REPO, else "backup_repo" in <state dir>/admin.json. Task: BACKUP_TASK. Its log: env
+    CJ_BACKUP_LOG, else "backup_log": the last good run (a no-change run counts) comes from it; unset/unreadable ->
+    the clone's last commit time.
     Bulk backup state dir: env CJ_BULK_BACKUP_STATE, else "bulk_backup_state" in admin.json, else ~/.cryoev/backup;
     its log: env CJ_BULK_BACKUP_LOG, else "bulk_backup_log", else ~/.cryoev/logs/backup_bulk.log. Task: BULK_TASK.
     Only the remote's NAME (before ':') is ever shown, never its path (it holds folder names); a failed summary line
@@ -698,9 +700,127 @@ def backup_repo(cfg) -> Path | None:
     return Path(val) if val else None
 
 
+def backup_log(cfg) -> Path | None:
+    val = _admin_setting(cfg, "CJ_BACKUP_LOG", "backup_log")
+    return Path(val) if val else None
+
+
+_HEAD_TIME_RE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})")
+_SHA_RE = re.compile(r"(?:committed|HEAD) ([0-9a-f]{4,40})")
+
+
+def parse_state_log(text: str, mtime=None) -> list:
+    """backup_state.log -> [{"time": epoch or None, "lines": [...]}], oldest first. Blocks start at the .bat's
+    '==== %DATE% %TIME%' header (read as M/D/YYYY H:MM:SS local; another locale's date gives None, except the last
+    block, which then takes the log's mtime)."""
+    blocks = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("===="):
+            m = _HEAD_TIME_RE.search(s)
+            t = None
+            if m:
+                mo, d, y, hh, mi, ss = (int(x) for x in m.groups())
+                try:
+                    t = datetime(y, mo, d, hh, mi, ss).timestamp()
+                except ValueError:
+                    t = None
+            blocks.append({"time": t, "lines": []})
+        elif s:
+            if not blocks:
+                blocks.append({"time": None, "lines": []})
+            blocks[-1]["lines"].append(s)
+    if blocks and blocks[-1]["time"] is None and mtime is not None:
+        blocks[-1]["time"] = mtime
+    return blocks
+
+
+def _state_good(lines) -> str | None:
+    for s in reversed(lines):
+        if s.startswith("backup_state:") and "FAILED" not in s and (
+                s.endswith("pushed") or "committed" in s or "no changes" in s):
+            return s
+    return None
+
+
+def _state_failed(lines) -> str | None:
+    for s in reversed(lines):
+        if s.startswith("backup_state: FAILED"):
+            return s
+    if any(s.startswith("Traceback") for s in lines):
+        return lines[-1]
+    return None
+
+
+def state_log_run(log: Path, now) -> dict | None:
+    """The text backup's last good run from its log (a no-change run counts: backup_state.py commits only when
+    something changed), and a failed block after it. None when the log can't be read or has no good run."""
+    try:
+        with open(log, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - BULK_LOG_TAIL))
+            text = f.read().decode("utf-8", "replace")
+        mtime = os.stat(log).st_mtime
+    except OSError:
+        return None
+    blocks = parse_state_log(text, mtime)
+    gi = next((i for i in range(len(blocks) - 1, -1, -1) if _state_good(blocks[i]["lines"])), None)
+    if gi is None or blocks[gi]["time"] is None:
+        return None
+    good, t = _state_good(blocks[gi]["lines"]), blocks[gi]["time"]
+    sha = _SHA_RE.search(good)
+    fail = None
+    for b in reversed(blocks[gi + 1:]):
+        line = _state_failed(b["lines"])
+        if line:
+            ft = b["time"] if b["time"] is not None else mtime
+            fail = {"line": redact_line(line), "time": datetime.fromtimestamp(ft).isoformat(timespec="seconds")}
+            break
+    age = max(0.0, now - t)
+    return {"time": datetime.fromtimestamp(t).isoformat(timespec="seconds"), "age_s": round(age),
+            "late": age > BACKUP_OLD_S, "what": "committed" if "committed" in good else "no changes",
+            "sha": sha.group(1) if sha else None, "last_failure": fail}
+
+
 def backup_commit(cfg, now=None) -> dict:
-    """The backup clone's last commit: {configured, time, age_s, late, subject, problem}."""
+    """The text backup: {configured, source, time, age_s, late, what, sha, commit_time, subject, last_failure,
+    log_problem, problem}. With a log (CJ_BACKUP_LOG / backup_log) the last good run comes from it (source "log");
+    without one, or when it can't be read or has no good run, from the clone's last commit time (source "commit")."""
     now = time.time() if now is None else now
+    out = {"source": "commit", "what": None, "sha": None, "commit_time": None, "last_failure": None,
+           "log_problem": None, **_commit_info(cfg, now)}
+    out["commit_time"] = out["time"]
+    log = backup_log(cfg)
+    if log is not None:
+        run_ = state_log_run(log, now)
+        if run_ is None:
+            out["log_problem"] = "The backup log could not be read or shows no good run: commit time used."
+        else:
+            out.update(run_, source="log", configured=True, problem=None)
+    return out
+
+
+def merge_task_failure(c: dict, t: dict) -> None:
+    """A non-zero task result from a run AFTER the log's last good run counts as a failed run. One from the same
+    run (within 2 min: a later step of the .bat failed after the backup itself was pushed) is only marked."""
+    if c.get("source") != "log" or t.get("ok") is not False or c.get("last_failure"):
+        return
+    good, last = parse_time(c.get("time")), None
+    try:
+        last = datetime.strptime(str(t.get("last_run")), "%m/%d/%Y %I:%M:%S %p").timestamp()
+    except ValueError:
+        return
+    if good is None:
+        return
+    if last > good + 120:
+        c["last_failure"] = {"line": f"the scheduled task ended with code {t.get('last_result')}",
+                             "time": datetime.fromtimestamp(last).isoformat(timespec="seconds")}
+    else:
+        t["backup_ok_same_run"] = True
+
+
+def _commit_info(cfg, now) -> dict:
+    """The backup clone's last commit: {configured, time, age_s, late, subject, problem}."""
     repo = backup_repo(cfg)
     if repo is None:
         return {"configured": False, "time": None, "age_s": None, "late": None, "subject": None,
@@ -955,6 +1075,7 @@ def _check_health(cfg) -> dict:
                           "bulk": _safe(fb, {"time": None, "late": None, "last_failure": None,
                                              "problem": "Unknown: the check failed."}),
                           "bulk_task": _safe(fbt, {"found": False, "problem": "The backup task check failed."})}}
+    _safe_call(merge_task_failure, out["backup"]["commit"], out["backup"]["task"], default=None)
     return out
 
 
@@ -1290,6 +1411,8 @@ def task_line(t: dict) -> str:
         bits = [b for b in (f"last run {t['last_run']}" if t.get("last_run") and not t.get("never") else None,
                             f"next {t['next_run']}" if t.get("next_run") else None,
                             (t.get("status") or "").lower() or None) if b]
+        if t.get("backup_ok_same_run"):
+            bits.append("the log shows that run's backup pushed; the code came from a later step")
         return (f'<li class="cj-admin-line"><b>Daily backup task</b>{chip(word, tone)}<span class="cj-mut '
                 f'cj-admin-meta">{esc(" · ".join(bits))}</span></li>')
     return (f'<li class="cj-admin-line"><b>Daily backup task</b>{chip("Unknown", "off")}<span class="cj-mut '
@@ -1404,11 +1527,30 @@ def render_health(h: dict) -> str:
         wat = f'<p class="cj-mut">{esc(w.get("problem") or "Unknown.")}</p>'
 
     c, t = h["backup"]["commit"], h["backup"]["task"]
-    if c.get("time"):
+    if c.get("time") and c.get("source") == "log":
+        tone = "warn" if c.get("late") else "ok"
+        word = "Late" if c.get("late") else "OK"
+        bits = [f"last run {when(parse_time(c['time']), now)}"]
+        if c.get("what") == "committed":
+            bits.append(f"committed {c.get('sha') or '?'}")
+        elif c.get("commit_time"):
+            bits.append(f"no changes since {when(parse_time(c['commit_time']), now)}")
+        else:
+            bits.append("no changes")
+        if c.get("late"):
+            bits.append(f"older than {BACKUP_OLD_S // 3600} h")
+        cl = (f'<li class="cj-admin-line"><b>Last good run</b>{chip(word, tone)}<span class="cj-mut '
+              f'cj-admin-meta">{esc(" · ".join(bits))}</span></li>')
+        f = _d(c.get("last_failure"))
+        if f.get("line"):
+            cl += (f'<li class="cj-admin-line"><b>Latest run</b>{chip("Failed", "warn")}<span class="cj-mut '
+                   f'cj-admin-meta cj-wrap">{esc(when(parse_time(f.get("time")), now))} · last run failed: '
+                   f'{esc(f["line"])}</span></li>')
+    elif c.get("time"):
         tone = "warn" if c.get("late") else "ok"
         word = "Late" if c.get("late") else "OK"
         cl = (f'<li class="cj-admin-line"><b>Last backup</b>{chip(word, tone)}<span class="cj-mut cj-admin-meta">'
-              f'{esc(when(parse_time(c["time"]), now))}</span></li>')
+              f'{esc(when(parse_time(c["time"]), now))} (last commit)</span></li>')
     else:
         cl = (f'<li class="cj-admin-line"><b>Last backup</b>{chip("Unknown", "off")}<span class="cj-mut '
               f'cj-admin-meta">{esc(c.get("problem") or "")}</span></li>')
