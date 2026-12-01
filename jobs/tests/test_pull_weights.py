@@ -143,6 +143,51 @@ class PullWeightsTests(T.TempRoots, unittest.TestCase):
             sync.main(["pull", "--share", str(self.share), "--all-weights"])
         self.assertEqual([a[3] for a in seen], [False, True])
 
+    def test_second_pull_refused_while_one_holds_the_lock(self):
+        """TODO #78: pull holds <CryoAI-laptop>/jobs/pull.lock for the whole pull; a second one is refused before
+        the ledger scan (nothing copied, no .pull_tmp, no importer, no ledger). Control: once released, the same
+        pull goes through."""
+        from data_utils.oslock import acquire_lock
+        fake_job(self.share)
+        lap, cai = self.roots()
+        (lap / "jobs").mkdir(parents=True, exist_ok=True)
+        calls = []
+        with mock.patch.object(sync, "registry_cmd", lambda *a: calls.append(a)), \
+                mock.patch.object(sync, "ledger", side_effect=AssertionError("scanned under someone else's lock")):
+            lock = acquire_lock(lap / sync.PULL_LOCK, 0)
+            try:
+                with self.assertRaisesRegex(sync.SyncError, "another pull holds .*pull.lock"):
+                    sync.pull(self.share, copier="shutil")
+            finally:
+                lock.close()
+        self.assertEqual(calls, [])
+        self.assertFalse((cai / "training outputs" / DS).exists())
+        self.assertFalse((lap / "jobs" / "pulled.jsonl").exists())
+        out = sync.pull(self.share, copier="shutil")               # control: the lock is free again
+        self.assertEqual(out[0]["status"], "done")
+        self.assertTrue((cai / "training outputs" / DS / "runs" / RUN / "weights" / "best.pt").is_file())
+
+    def test_pull_lock_spans_import_and_set_status(self):
+        """The lock is still held while the importer and set-status run (a second pull is refused then too)."""
+        from data_utils.oslock import acquire_lock
+        fake_job(self.share)
+        lap, _ = self.roots()
+        seen = []
+        real = sync.registry_cmd
+
+        def probe(*a):
+            other = acquire_lock(lap / sync.PULL_LOCK, 0)
+            seen.append((a[0], other is None))
+            if other is not None:
+                other.close()
+            return real(*a)
+        with mock.patch.object(sync, "registry_cmd", probe):
+            sync.pull(self.share, copier="shutil")
+        self.assertEqual(seen, [("import", True), ("set-status", True)])
+        again = acquire_lock(lap / sync.PULL_LOCK, 0)               # released at the end
+        self.assertIsNotNone(again)
+        again.close()
+
     def test_left_on_share_only_matches_weights_epochs(self):
         run = fake_job(self.share)
         (run / "weights" / "epochs.txt").write_text("x")             # not epoch*.pt

@@ -19,7 +19,8 @@ push: the job must be a `train` job in the registry (`registry.py job new --type
 pull: for each d/<job>/ with DONE.json not pulled yet, copies runs/<run>/ to <CryoAI>/training outputs/<dataset>/
   runs/<run>/ (new folders only, never overwrites; staged under <dataset>/.pull_tmp/), runs the importer
   (`registry.py import`) and `registry.py set-status <job> done|blocked --reason`, then logs the pull in
-  <CryoAI-laptop>/jobs/pulled.jsonl. Pulling again adds nothing. weights/epoch*.pt (save_period checkpoints,
+  <CryoAI-laptop>/jobs/pulled.jsonl. Pulling again adds nothing. One pull at a time: <CryoAI-laptop>/jobs/pull.lock
+  is held for the whole pull; a second one is refused. weights/epoch*.pt (save_period checkpoints,
   ~209 MB each) stay on the share unless --all-weights; best.pt and last.pt always come; the ledger line's
   not_pulled = {files, bytes, paths} lists what was left.
 retry: moves d/<job>/ to d/.retired/<job>_<time>/ so the runner picks the job again (nothing is deleted).
@@ -704,11 +705,29 @@ def registry_cmd(*args):
     return r.stdout
 
 
+PULL_LOCK = Path("jobs") / "pull.lock"           # <CryoAI-laptop>/jobs/pull.lock: one pull at a time (TODO #78)
+
+
 def pull(share, who=None, copier="auto", all_weights=False):
     """-> list of {job, status, copied, skipped, not_pulled}. Raises SyncError after logging what succeeded.
     weights/epoch*.pt stay on the share unless all_weights; not_pulled = {files, bytes, paths} (also in the ledger).
-    who: the set-status person, actor.who() (flag > $CRYOEV_FOR > pujan)."""
+    who: the set-status person, actor.who() (flag > $CRYOEV_FOR > pujan).
+    Holds <CryoAI-laptop>/jobs/pull.lock for the whole pull (the ledger scan, the copies into .pull_tmp, the
+    importer and set-status): a second pull at the same time is refused, never run side by side."""
+    from data_utils.oslock import acquire_lock
     who = actor.current(who, default=DEFAULT_WHO)["who"]   # also checks $CRYOEV_VIA before anything is copied
+    lock_path = config.laptop_root() / PULL_LOCK
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = acquire_lock(lock_path, 0)
+    if lock is None:
+        raise SyncError(f"another pull holds {lock_path}; nothing was pulled. Run pull again when it has finished")
+    try:
+        return _pull_locked(share, who, copier, all_weights)
+    finally:
+        lock.close()
+
+
+def _pull_locked(share, who, copier, all_weights):
     share = Path(share)
     dd = share / C.D
     led_path = ledger_path()
