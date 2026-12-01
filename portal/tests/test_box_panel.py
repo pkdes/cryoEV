@@ -35,15 +35,21 @@ except ImportError:  # pragma: no cover
     sync_playwright = None
 
 HAVE_RCLONE = Path(RCLONE).is_file()
-XSS_DIR = "x&amp;y 'q'"                # a folder name that would read differently if it went in as HTML
+XSS_DIR = "x&amp;y 'q'"                # literally this name on disk: it would read "x&y 'q'" if it went in as HTML
+AMP_DIR = "a&b 'c'"                    # a plain & and quotes: must show exactly so (never "&amp;": not escaped twice)
+AMP_FILE = "grid3 & 'x'.mrc"
 
 
 def make_remote(base: Path) -> Path:
-    """<base>/remote/Lab/20261125: grid1 montage + atlas + a non-raw file, sub-folders grid2/ (a montage) and XSS_DIR."""
+    """<base>/remote/Lab/20261125: grid1 montage + atlas + a non-raw file, sub-folders grid2/ (a montage), XSS_DIR and
+    AMP_DIR (a file whose name has & and quotes)."""
     root = base / "remote"
     src = root / "Lab" / "20261125"
     (src / "grid2").mkdir(parents=True)
     (src / XSS_DIR).mkdir()
+    (src / AMP_DIR).mkdir()
+    (src / AMP_DIR / AMP_FILE).write_bytes(TPC.mrc_bytes())
+    (src / AMP_DIR / (AMP_FILE + ".mdoc")).write_text(TPC.MDOC, encoding="utf-8")
     (src / "grid1-pos1.mrc").write_bytes(TPC.mrc_bytes())
     (src / "grid1-pos1.mrc.mdoc").write_text(TPC.MDOC, encoding="utf-8")
     (src / "grid1-atlas.mrc").write_bytes(TPC.mrc_bytes())
@@ -128,7 +134,14 @@ class Panel(TPC.Base):
         r = self.jpost("/predict/api/box/list", {"remote": self.remote}, "advanced")
         self.assertEqual(r.status_code, 200, r.text)
         j = r.json()
-        self.assertEqual(sorted(j["dirs"]), sorted(["grid2", XSS_DIR]))
+        self.assertEqual(sorted(j["dirs"]), sorted(["grid2", XSS_DIR, AMP_DIR]))
+        # names round-trip exactly: the JSON carries the raw name (no HTML escaping on the server)
+        amp = self.jpost("/predict/api/box/list", {"remote": self.remote + "/" + AMP_DIR}, "advanced")
+        self.assertEqual(amp.status_code, 200, amp.text)
+        self.assertNotIn("&amp;", amp.text)
+        self.assertNotIn("&#x27;", amp.text)
+        self.assertEqual(amp.json()["remote"], self.remote + "/" + AMP_DIR)
+        self.assertEqual([f["name"] for f in amp.json()["files"]], [AMP_FILE, AMP_FILE + ".mdoc"])
         self.assertEqual([f["name"] for f in j["files"]],
                          ["grid1-atlas.mrc", "grid1-atlas.mrc.mdoc", "grid1-pos1.mrc", "grid1-pos1.mrc.mdoc"])
         self.assertIn({"name": "notes.jpg", "why": "not a raw file"}, j["left"])
@@ -238,12 +251,27 @@ class Browser(TPC.Browser):
                 page.click('.cj-predict-box-dirs button:text-is("20261125/")')
                 self.listed(page, root + "/Lab/20261125")
                 names = page.eval_on_selector_all(".cj-predict-box-dirs button", "bs => bs.map(b => b.textContent)")
-                self.assertEqual(sorted(names), sorted(["grid2/", XSS_DIR + "/"]))   # as text, not as HTML
+                self.assertEqual(sorted(names), sorted(["grid2/", XSS_DIR + "/", AMP_DIR + "/"]))   # text, not HTML
                 groups = page.eval_on_selector_all(".cj-predict-box-pick b", "bs => bs.map(b => b.textContent)")
                 self.assertEqual(groups, ["Grid 1"])                            # the atlas pair is not offered
                 self.assertIn("3 files left out", page.text_content("[data-cj-box-out]"))
                 self.assertIn("2 files chosen", page.text_content("[data-cj-box-info]"))
                 self.shot(page, f"box_listed_{width}")
+                # a name with & and quotes shows exactly as on disk: chip, Folder: line, the Files list, the path box
+                page.click(".cj-predict-box-dirs button >> text=" + json.dumps(AMP_DIR + "/"))
+                want = root + "/Lab/20261125/" + AMP_DIR
+                page.wait_for_function("w => { const p = document.querySelector('.cj-predict-box-path');"
+                                       " return p && p.textContent === 'Folder: ' + w; }", arg=want, timeout=30000)
+                page.click(".cj-predict-box-group summary")
+                files = page.eval_on_selector_all(".cj-predict-box-files li", "ls => ls.map(l => l.textContent)")
+                self.assertEqual([f.split(" (")[0] for f in files], [AMP_FILE, AMP_FILE + ".mdoc"])
+                self.assertEqual(page.input_value("[data-cj-box-path]"), want)
+                text = page.text_content("#cj-predict-box")
+                self.assertNotIn("&amp;", text.replace(XSS_DIR, ""))
+                self.assertNotIn("&#", text)
+                self.shot(page, f"box_amp_{width}")
+                page.click("[data-cj-box-up]")
+                self.listed(page, root + "/Lab/20261125")
                 # Up, and back down into grid2 (a grid folder)
                 page.click("[data-cj-box-up]")
                 self.listed(page, root + "/Lab")
