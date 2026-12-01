@@ -22,6 +22,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -38,6 +39,12 @@ XSS = TPC.XSS
 CID = "20261101_a1b2c3"
 OWNER = "adv"
 PNG = TPC.png16()
+
+
+def ago(minutes: float) -> str:
+    """A local ISO time `minutes` before now (as runner.now_iso writes them). Fixture times must be relative: the
+    input sweep removes inputs CJ_RAW_KEEP_DAYS after `finished`, so a fixed date breaks the tests a week later."""
+    return (datetime.now() - timedelta(minutes=minutes)).isoformat(timespec="seconds")
 
 
 def describe_doc(recipe="20261027", ov=None, text="Gaussian bandpass, keeps structures >2 nm", recorded=True):
@@ -132,17 +139,17 @@ class Base(TPC.Base):
         (inp / "grid1-pos1.mrc.mdoc").write_text(TPC.MDOC, encoding="utf-8")
         meta = {"schema": "cj_convert/1", "id": cid, "owner": owner, "session": cid.split("_")[0], "recipe": "20261027",
                 "gpu": False, "source": {"kind": "upload", "files": ["grid1-pos1.mrc", "grid1-pos1.mrc.mdoc"]},
-                "inputs": [str(inp / "grid1-pos1.mrc.mdoc")], "sample_key": None, "created": "2026-11-09T10:00:00",
+                "inputs": [str(inp / "grid1-pos1.mrc.mdoc")], "sample_key": None, "created": ago(10),
                 "input_bytes": 5000}
         if params:
             meta["params"] = params
         (d / "convert.json").write_text(json.dumps(meta), encoding="utf-8")
-        st = {"state": "done", "finished": "2026-11-09T10:01:00", "warnings": [], "n_tiles": 2,
+        st = {"state": "done", "finished": ago(9), "warnings": [], "n_tiles": 2,
               "result": {"ok": True, "nm_per_px": [1.4724], "montages": ["grid1_1"], "compute": "CPU"}}
         (d / "status.json").write_text(json.dumps(st), encoding="utf-8")
         if not keep_input:
             shutil.rmtree(inp)
-            st["inputs_removed"] = "2026-11-09T12:00:00"
+            st["inputs_removed"] = ago(5)
             (d / "status.json").write_text(json.dumps(st), encoding="utf-8")
         return d
 
