@@ -256,7 +256,9 @@ def render_detail(d, error, extra="") -> str:
     out.append(f'<p class="cj-data-more"><a class="cj-data-lnk" href="{esc(lineage_href(kind, d["id"]))}">'
                + ("Lineage: what was made from it" if kind in SOURCE_ENTITIES else "Lineage: where this came from")
                + "</a></p>")
-    if d.get("gap"):
+    if d.get("gap_carried"):                         # values shown as usual, kept from the last import (#104)
+        out.append(f'<p class="cj-mut">{esc(US.CARRIED_NOTE)}</p>')
+    elif d.get("gap"):
         out.append(f'<p class="cj-mut">Acquisition details are not available: {esc(d["gap"])}</p>')
     if kind == "session":
         out.append(render_session_extras(d, extra))

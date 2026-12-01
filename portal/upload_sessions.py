@@ -77,6 +77,8 @@ RECORDED_BY = "portal/upload_sessions.py"
 ACQ_KEYS = ("instrument", "magnification", "pixel_size_a", "defocus_um", "target_defocus_um", "dose", "voltage_kv",
             "binning", "acq_dates", "n_mdoc", "n_imaging", "n_other", "other_magnification")
 LAB_KEYS = ("status", "local_folder", "sample_labels", "session_grids", "date", "date_basis") + ACQ_KEYS
+ACQ_CARRIED = "acquisition values kept from the last registry line"   # = registry/importers.py ACQ_CARRIED (tied)
+CARRIED_NOTE = "Acquisition values are from the last import; raw not on this machine."
 CID_RE = re.compile(r"^(\d{8}(?:-\d+)?)_[0-9a-f]{6}$")
 SESSION_RE = re.compile(r"^\d{8}(-\d+)?$")
 SLOT_RE = re.compile(r"^\d{1,3}$")
@@ -475,6 +477,23 @@ def upload_acquisition(record: dict) -> dict:
 
 def has_acquisition(record: dict) -> bool:
     return any(_dict(record).get(k) not in (None, [], {}) for k in ACQ_KEYS)
+
+
+def acquisition_carried(record: dict) -> bool:
+    """The importer kept the acquisition values from the last line (raw not read now: round 18, #104)."""
+    gap = _dict(record).get("acquisition_gap")
+    return isinstance(gap, str) and gap.endswith(ACQ_CARRIED) and has_acquisition(record)
+
+
+def acquisition_is_upload(record: dict) -> bool:
+    """The record's top-level acquisition summary is one of its conversions' (what a portal-made session starts with),
+    whether or not the lab importer later added a local_folder."""
+    rec = _dict(record)
+    for c in conversions_of(rec):
+        acq = _dict(c.get("acquisition"))
+        if acq and all(rec.get(k) == v for k, v in acq.items()):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------- session details

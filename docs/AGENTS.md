@@ -97,7 +97,7 @@ set-production`, `cryoev roboflow ...`: exit 3, with a pointer here). The user r
 | `feedback status <n> "<status>" [--do]` | write | New / Planned / "In progress" / Done / "Won't do"; backs the file up to `~/.cryoev/backups/feedback/<UTC>.jsonl` first |
 | `feedback reply <n> "<text>" [--do]` | write | a reply its author sees; backup first |
 | `pull labels\|predictions\|results\|dataset <id> --out DIR [--with-images] [--do]` | write (outside the data) | copies what the record points to into `DIR/<id>/` + `MANIFEST.sha256` + `pull.json`; never overwrites |
-| `register [--do]` | write | `registry.py import`, then `registry/history_page.py` **regenerates** `<registry>/history.html`. The import may **restate production** (the user's recorded decision for the production model, when its current line lost it); the dry run says so |
+| `register [--do] [--allow-removals]` | write | `registry.py import`, then `registry/history_page.py` **regenerates** `<registry>/history.html`. The import may **restate production** (the user's recorded decision for the production model, when its current line lost it); the dry run says so. The dry run lists fields the new lines would remove / change; a removal (other than a `*_gap` clearing) refuses `--do` unless `--allow-removals` |
 | `predict new <predict_set create args> [--do]` | write | `jobs/predict_set.py create` (dry run = its `--dry-run`: every check, nothing written). Only exact create options (no abbreviations); `--dry-run` is the CLI's own; values under Box refused |
 
 Common flags: `--do` (really do it), `--who <id>` (else `CRYOEV_FOR`; required with `--do`), `--json` (reads).

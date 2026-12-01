@@ -319,10 +319,43 @@ class RawGone(unittest.TestCase):
         self.raw.with_name("raw moved to Box").rename(self.raw)
         f = self.raw / "grid5-pos1.mrc.mdoc"
         f.write_text(f.read_text(encoding="utf-8").replace("Defocus = -2.0", "Defocus = -1.0"), encoding="utf-8")
+        imp = importers.Importer(self.root, parser=CountingParser(), **self.kw).scan()
+        imp.write(dry_run=True)
+        removed, changed, blocking = imp.field_diff()             # the register guard's view: a gap clearing is fine
+        self.assertEqual([(e, i, k) for e, i, k, _, _ in removed], [("session", self.SID, "acquisition_gap")])
+        self.assertEqual(blocking, [])
+        self.assertIn(("session", self.SID, "defocus_um"), [(e, i, k) for e, i, k, _, _ in changed])
         self.run_import()
         s3 = self.session()
         self.assertNotIn("acquisition_gap", s3)
         self.assertEqual((s3["n_mdoc"], s3["defocus_um"]["max"], s3["instrument"]), (4, -1.0, "Scope"))
+
+    def test_every_file_unreadable_is_carried(self):
+        """Raw there but no file parses (cache miss): nothing was read, so the last line's values stay (control: one
+        readable file -> recomputed from it, no carry)."""
+        s1 = self.first[self.SID]
+
+        def broken(path):
+            if self.SID in path:
+                raise ValueError("unreadable")
+            return PARSER(path)
+        (self.root / importers.MDOC_CACHE).unlink()
+        importers.run(self.root, parser=broken, **self.kw)
+        s2 = self.session()
+        for k in importers.ACQ_KEYS:
+            self.assertEqual(s2.get(k), s1.get(k), k)
+        self.assertIn("all 4 .mdoc/.idoc files unreadable", s2["acquisition_gap"])
+        self.assertIn(importers.ACQ_CARRIED, s2["acquisition_gap"])
+
+        def one_readable(path):
+            if self.SID in path and "pos1" not in path:
+                raise ValueError("unreadable")
+            return PARSER(path)
+        (self.root / importers.MDOC_CACHE).unlink()
+        importers.run(self.root, parser=one_readable, **self.kw)
+        s3 = self.session()
+        self.assertEqual((s3["n_imaging"], s3["magnification"]), (1, [11000]))        # from grid5-pos1 alone
+        self.assertNotIn(importers.ACQ_CARRIED, s3["acquisition_gap"])
 
     def test_control_without_carry_fields_are_lost(self):
         """The check above can see a loss: with the carry list emptied the same move drops the fields."""
@@ -439,23 +472,11 @@ def regex_mdoc(path):
 
 
 def record_diff(old, cur, allowed):
-    """{id: record} before / after -> ([removed], [changed]) lines over every entity: a record gone, a field gone,
-    a value changed (allowed(id, key, old value, new value) True: a known correction). importers.IGNORE aside."""
-    removed, changed = [], []
-    for i, rec in old.items():
-        new = cur.get(i)
-        if new is None:
-            removed.append(f"{i}: record removed")
-            continue
-        ent = rec["schema"].split("/")[0]
-        for k, v in rec.items():
-            if k in importers.IGNORE:
-                continue
-            if k not in new:
-                removed.append(f"{ent} {i}.{k} removed (was {json.dumps(v)[:80]})")
-            elif new[k] != v and not allowed(i, k, v, new[k]):
-                changed.append(f"{ent} {i}.{k}: {json.dumps(v)[:80]} -> {json.dumps(new[k])[:80]}")
-    return removed, changed
+    """importers.record_diff as readable lines: ([removed], [changed])."""
+    removed, changed = importers.record_diff(old, cur, allowed)
+    return ([f"{i}: record removed" if k is None else f"{e} {i}.{k} removed (was {json.dumps(v)[:80]})"
+             for e, i, k, v, _ in removed],
+            [f"{e} {i}.{k}: {json.dumps(v)[:80]} -> {json.dumps(n)[:80]}" for e, i, k, v, n in changed])
 
 
 @unittest.skipUnless(REAL_REG and REAL_REG.is_dir() and PROC and PARSER, "real registry / processing root not found")

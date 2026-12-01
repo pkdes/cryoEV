@@ -48,7 +48,7 @@ Raw imaging (2026-11-05, additive; nothing in Cryo-image-processing is written):
   parser's sha256) in `<registry>/cache/mdoc_summaries.json`: derived, safe to delete. Plus local_folder and
   sample_labels (sample_key.csv). No raw folder / no parser -> `acquisition_gap` says why.
 - raw gone (round 18, #104): when the raw metadata is not read at all (no session folder, no raw folder, no
-  .mdoc/.idoc, no parser) and the session has a line, its acquisition fields (ACQ_KEYS, incl. n_mdoc; for an
+  .mdoc/.idoc, no parser, every file unreadable) and the session has a line, its acquisition fields (ACQ_KEYS, incl. n_mdoc; for an
   upload session the portal's top-level ones) are carried from that line, and acquisition_gap says so. Raw back:
   recomputed, and the gap is gone (it is never carried). The mdoc cache drops an entry only when its session's raw
   was read this run and the file is not there any more; a session whose raw is gone keeps its entries.
@@ -496,6 +496,7 @@ class Importer:
         self.excluded = Counter()
         self.lists = {}                     # registry-relative path -> text (written by write())
         self.acq_unread = set()             # sessions whose raw metadata was not read at all (write() carries)
+        self.replaced = {}                  # id -> (current line, record appended / to append) for changed records
 
     def refuse(self, why, ident):
         self.refused[why] += 1
@@ -730,7 +731,6 @@ class Importer:
         if self.parser is None:
             self.acq_unread.add(sid)
             return {"n_mdoc": len(files), "acquisition_gap": "canonical parser cryoem_core/metadata.py not found"}
-        self.mdoc_cache.read.add(sid)
         out, bad = [], 0
         for f in files:
             try:
@@ -738,7 +738,12 @@ class Importer:
                 out.append((f.name, self.mdoc_cache.get(key, f.stat(), lambda f=f: file_summary(*self.parser(str(f))))))
             except (OSError, ValueError, UnicodeDecodeError):
                 bad += 1
-        res = session_acquisition(out) if out else {}
+        if not out:                         # every file unreadable: nothing read, so carried like missing raw
+            self.acq_unread.add(sid)
+            return {"n_mdoc": len(files), "acquisition_gap": f"all {len(files)} .mdoc/.idoc files unreadable: "
+                                                             "raw metadata not read"}
+        self.mdoc_cache.read.add(sid)
+        res = session_acquisition(out)
         res["n_mdoc"] = len(files)
         if bad:
             res["acquisition_gap"] = f"{bad} of {len(files)} .mdoc/.idoc files unreadable (left out)"
@@ -1136,6 +1141,7 @@ class Importer:
                         {k: v for k, v in old.items() if k not in IGNORE}:
                     repair |= set(files or ())
                     continue
+                self.replaced[rid] = (old, full)
             rec = dict(rec, recorded_by=self.tag)
             try:
                 n_files = self.changed_files(files)
@@ -1174,6 +1180,13 @@ class Importer:
         gap = rec.get("acquisition_gap") or "raw metadata not read"
         return dict(rec, **kept, acquisition_gap=f"{gap}; {ACQ_CARRIED}")
 
+    def field_diff(self):
+        """After write() (a dry run too): what the appended lines remove / change against the current ones ->
+        (removed, changed, blocking); blocking = removals other than removal_ok (a gap cleared)."""
+        removed, changed = record_diff({i: o for i, (o, _) in self.replaced.items()},
+                                       {i: n for i, (_, n) in self.replaced.items()})
+        return removed, changed, [r for r in removed if not removal_ok(r[2])]
+
     def _restate_production(self, prod_id, who, cur) -> bool:
         """PRODUCTION is a seed for an empty or rebuilt registry, never an override (round 10, TODO #62): restate it
         only when the model exists, isn't production now, NO line in its history is a decision by PRODUCTION_WHO in
@@ -1186,6 +1199,43 @@ class Importer:
             return False                       # the user decided something about this model: follow that
         return not any(m.get("status") == "production" for k, m in cur.items()
                        if k != prod_id and registry.entity_of(m) == "model")
+
+def record_diff(old, new, allowed=None):
+    """{id: record} before / after -> ([removed], [changed]) over every entity, as (entity, id, key, old value, new
+    value) tuples (new value None for a removal; key None for a whole record gone). IGNORE keys aside; allowed(id,
+    key, old value, new value) True = a known correction, left out."""
+    removed, changed = [], []
+    for i, rec in old.items():
+        ent = str(rec.get("schema", "?")).split("/")[0]
+        cur = new.get(i)
+        if cur is None:
+            removed.append((ent, i, None, None, None))
+            continue
+        for k, v in rec.items():
+            if k in IGNORE or (allowed and k in cur and allowed(i, k, v, cur[k])):
+                continue
+            if k not in cur:
+                removed.append((ent, i, k, v, None))
+            elif cur[k] != v:
+                changed.append((ent, i, k, v, cur[k]))
+    return removed, changed
+
+
+def removal_ok(key) -> bool:
+    """A field whose removal loses nothing: a `*_gap` reason going away (the data it said was missing is back)."""
+    return isinstance(key, str) and key.endswith("_gap")
+
+
+def diff_summary(removed, changed, examples=2) -> list:
+    """Per entity.key counts with example ids, for a dry run: ['removed  session.instrument x7 (e.g. a, b)', ...]."""
+    out = []
+    for word, rows in (("removed", removed), ("changed", changed)):
+        by = defaultdict(list)
+        for ent, i, k, _v, _n in rows:
+            by[f"{ent}.{k or '<record>'}"].append(i)
+        out += [f"{word:8} {key} x{len(v)} (e.g. {', '.join(v[:examples])})" for key, v in sorted(by.items())]
+    return out
+
 
 REQUIRED_NULL = {"image": ("session", "grid"), "model": ("run",),
                  "dataset": ("images_sha256", "image_list", "counts_trained", "counts_listed"),

@@ -23,7 +23,7 @@ class DryRun(F.Platform):
             runs = [("feedback", "status", 1, "Done"), ("feedback", "reply", 1, "fixed in round 9"),
                     ("pull", "predictions", F.PS_ID, "--out", self.out, "--with-images"),
                     ("pull", "results", F.PS_ID, "--out", self.out),
-                    ("register",),
+                    ("register", "--allow-removals"),        # the samples' sources are not here: see below
                     ("predict", "new", *self.predict_args)]
             results = {r[:2]: self.cli(*r) for r in runs}
         self.assertEqual(self.snapshot(), before, "a dry run wrote something")
@@ -38,11 +38,11 @@ class DryRun(F.Platform):
             self.assertIn("DRY RUN: nothing was written", out, key)
             self.assertIn("recorded as: claude for pujan", out, key)
         self.assertIn("[predict_set] DRY RUN, nothing written", results[("predict", "new")][1])
-        self.assertIn("appended (dry run)", results[("register",)][1])
-        self.assertIn("regenerates", results[("register",)][1])
+        self.assertIn("appended (dry run)", results[("register", "--allow-removals")][1])
+        self.assertIn("regenerates", results[("register", "--allow-removals")][1])
         # the samples' production model reads "candidate": the real import would restate the user's decision
-        self.assertIn(f"would restate production for {F.MODEL} as recorded by the user", results[("register",)][1])
-        self.assertIn("model (set-status production)=1", results[("register",)][1])
+        self.assertIn(f"would restate production for {F.MODEL} as recorded by the user", results[("register", "--allow-removals")][1])
+        self.assertIn("model (set-status production)=1", results[("register", "--allow-removals")][1])
         # control: the same pull with --do changes the snapshot (the hash check sees writes)
         with self.as_agent():
             rc, out, err = self.cli("pull", "predictions", F.PS_ID, "--out", self.out, "--do")
@@ -290,11 +290,34 @@ class Round9QC(F.Platform):
         finally:
             os.rmdir(link)
 
+    def test_register_refuses_removals(self):
+        """Round 18 guard: the sample records name a run folder, weights and classes this platform does not have, so
+        the import would strip fields. The dry run lists them per entity.field and says refused; --do refuses before
+        importing (nothing appended; the refusal is the logged result); --allow-removals goes ahead (below)."""
+        before = self.snapshot()
+        rc, out, err = self.cli("register")
+        self.assertEqual(rc, 2, err)
+        self.assertRegex(out, r"field diff vs the current lines: [1-9]\d* removed")   # count: what this machine has
+        self.assertIn("removed  run.job_bundle x1", out)
+        self.assertIn("removed  model.classes x1", out)
+        self.assertIn("DRY RUN: refused", out)
+        self.assertEqual(self.snapshot(), before)
+        jsonl = {p.name: p.read_bytes() for p in self.reg.glob("*.jsonl")}
+        with self.as_agent():
+            rc, out, err = self.cli("register", "--do")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("--allow-removals", err)
+        self.assertEqual({p.name: p.read_bytes() for p in self.reg.glob("*.jsonl")}, jsonl)
+        self.assertFalse((self.reg / "history.html").exists())
+        log = self.action_log()
+        self.assertEqual([x["detail"]["phase"] for x in log], ["requested", "result"])
+        self.assertIn("would remove fields", log[1]["detail"]["result"]["error"])
+
     def test_register_do(self):
         page = self.reg / "history.html"
         self.assertFalse(page.exists())
         with self.as_agent():
-            rc, out, err = self.cli("register", "--do")
+            rc, out, err = self.cli("register", "--do", "--allow-removals")
         self.assertEqual(rc, 0, err)
         self.assertIn("history page regenerated", out)
         self.assertTrue(page.is_file() and page.stat().st_size > 1000)
