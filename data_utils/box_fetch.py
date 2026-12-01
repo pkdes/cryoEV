@@ -30,7 +30,9 @@ Plan (read only; the dry run): for each selected row,
     original), and the file is refused unless this log is the original one.
 Fetch (--do): `rclone copyto <box_copy> <local_path>.<pid>.fetch_part` (a temp name next to the target), size and
 SHA-1 of the downloaded bytes checked against BOTH the log and Box, then renamed into place without overwriting
-(a file that appeared meanwhile wins; the temp copy is removed).
+(a file that appeared meanwhile wins; the temp copy is removed). The temp name is reserved exclusively: a file
+already there under that name is never reused or removed (that file fails). Paths over 240 characters use the
+Windows long-path form. The plan lists leftover *.fetch_part / *.partial files in the target folders (never removed).
 rclone is only ever run with ALLOWED_VERBS (lsjson, copyto from Box to a local temp name) and --tpslimit 8: nothing
 on Box is ever written, moved or deleted.
 """
@@ -55,7 +57,7 @@ PART = ".fetch_part"
 LIST_TIMEOUT_S = 600
 COPY_TIMEOUT_S = 6 * 3600
 SHA1 = re.compile(r"[0-9a-f]{40}")
-BOX_PATH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*:")
+BOX_PATH = re.compile(r"^box:")                    # the deletion logs only point at the box: remote
 REMOTE_BAD = re.compile(r"(^|[/\\])\.\.([/\\]|$)|[\x00-\x1f]")
 REPO = Path(__file__).resolve().parent.parent
 
@@ -87,7 +89,7 @@ def load_config(path=None) -> dict:
         raise FetchError(f"fetch config {p}: \"rclone\" must be a path or an argv list")
     br = c.get("box_roots")
     if br is not None and not (isinstance(br, list) and all(isinstance(x, str) and BOX_PATH.match(x) for x in br)):
-        raise FetchError(f"fetch config {p}: \"box_roots\" must be a list of rclone paths (remote:folder/)")
+        raise FetchError(f"fetch config {p}: \"box_roots\" must be a list of box: paths (box:folder/)")
     return c
 
 
@@ -132,7 +134,7 @@ def read_log(path) -> list:
         if not problem and not size.isdigit():
             problem = "the log's bytes is not a whole number"
         if not problem and (not BOX_PATH.match(box) or REMOTE_BAD.search(box) or box.endswith("/")):
-            problem = f"box_copy {box!r} is not an rclone file path"
+            problem = f"box_copy {box!r} is not a box: file path"
         row = {"rel": rel, "key": PG.rel_key(rel), "bytes": int(size) if size.isdigit() else None, "sha1": sha,
                "box": box, "line": n, "problem": problem}
         prev = seen.get(row["key"])
@@ -263,9 +265,9 @@ def plan(cfg: dict, log, prefixes=(), dest_root=None, box=None) -> dict:
         problem = PG.protected_problem(dest_root)
         if problem:
             raise FetchError(f"--dest-root: {problem}")
-        if not dest_root.is_dir():
+        if not os.path.isdir(PG._long(dest_root)):
             raise FetchError(f"--dest-root {dest_root} is not a folder")
-    elif not root.is_dir():
+    elif not os.path.isdir(PG._long(root)):
         raise FetchError(f"the root of {_name(entry)}, {root}, is not a folder")
     group = [e for e in cfg["logs"] if PG.normalize(e["root"]) == PG.normalize(root)]
     tables = []
@@ -394,7 +396,8 @@ def plan(cfg: dict, log, prefixes=(), dest_root=None, box=None) -> dict:
                 break
             if it["state"] != "fetch":
                 break
-    return {"entry": entry, "root": root, "dest_root": dest_root, "items": items, "box": box}
+    return {"entry": entry, "root": root, "dest_root": dest_root, "items": items, "box": box,
+            "leftovers": leftovers(items)}
 
 
 def counts(items: list) -> dict:
@@ -412,6 +415,37 @@ def _unlink(p):
         os.unlink(PG._long(p))
     except FileNotFoundError:
         pass
+
+
+def makedirs(folder):
+    """os.makedirs, long-path safe: each missing level is made on its own (os.makedirs on a long-path-prefixed
+    path fails on Python 3.11 when parents are missing, WinError 123)."""
+    folder = Path(os.path.abspath(str(folder)))
+    missing = []
+    for a in (folder, *folder.parents):
+        if os.path.isdir(PG._long(a)):
+            break
+        missing.append(a)
+    for a in reversed(missing):
+        try:
+            os.mkdir(PG._long(a))
+        except FileExistsError:
+            if not os.path.isdir(PG._long(a)):
+                raise
+
+
+def leftovers(items: list) -> list:
+    """Temp files a stopped fetch (*.fetch_part) or rclone (*.partial) left in the target folders: listed, never
+    removed."""
+    folders = sorted({str(Path(it["target"]).parent) for it in items if it.get("target")})
+    out = []
+    for d in folders:
+        try:
+            names = os.listdir(PG._long(d))
+        except OSError:
+            continue
+        out += [str(Path(d) / n) for n in sorted(names) if n.endswith((PART, ".partial"))]
+    return out
 
 
 def _place(tmp, target):
@@ -435,9 +469,15 @@ def fetch(cfg: dict, planned: dict, out=print) -> list:
             it["state"], it["why"] = "failed", f"no longer allowed: {problem}"
             continue
         tmp = target.with_name(f"{target.name}.{os.getpid()}{PART}")
+        mine = False
         try:
-            os.makedirs(PG._long(target.parent), exist_ok=True)
-            _unlink(tmp)
+            makedirs(target.parent)
+            try:                                       # reserve the temp name: never reuse or remove another file
+                os.close(os.open(PG._long(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                raise RuntimeError(f"{tmp} is already there (a leftover temp file?): not touched; check and remove "
+                                   "it by hand, then fetch again")
+            mine = True
             r = rclone(argv0, "copyto", it["box"], str(tmp), timeout=COPY_TIMEOUT_S)
             if r.returncode != 0:
                 raise RuntimeError(f"rclone copyto failed: {_tail(r.stderr)}")
@@ -457,5 +497,6 @@ def fetch(cfg: dict, planned: dict, out=print) -> list:
             it["state"], it["why"] = "failed", str(e)[:400]
             out(f"  FAILED   {it['rel']}: {it['why']}")
         finally:
-            _unlink(tmp)
+            if mine:
+                _unlink(tmp)
     return planned["items"]

@@ -67,6 +67,11 @@ def show(planned, show_all=False) -> None:
     c = BF.counts(items)
     print("\n" + ", ".join(f"{k}: {v['files']} file(s), {_mb(v['bytes'])}" for k, v in sorted(c.items())))
     print(f"Box folders listed: {planned['box'].calls}")
+    if planned.get("leftovers"):
+        print(f"\nleftover temp files in the target folders ({len(planned['leftovers'])}; not removed, check and "
+              "delete by hand):")
+        for x in planned["leftovers"]:
+            print(f"  {x}")
 
 
 def run(a) -> int:

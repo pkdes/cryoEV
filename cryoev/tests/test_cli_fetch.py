@@ -49,8 +49,10 @@ FAKE = textwrap.dedent('''\
             out.append({"Path": n, "Name": n, "Size": os.path.getsize(p), "IsDir": False,
                         "Hashes": {"sha1": sha} if sha else {}})
         print(json.dumps(out)); sys.exit(0)
-    if verb == "copyto":
-        src, dst = local(argv[1]), argv[2]
+    if verb == "copyto":                       # like rclone: long local paths work (long-path prefix past 240)
+        src, dst = local(argv[1]), os.path.abspath(argv[2])
+        if len(dst) > 240:
+            dst = chr(92) * 2 + "?" + chr(92) + dst
         assert not argv[2].startswith("box:")
         if argv[1] in S["garble"]:
             open(dst, "wb").write(b"X" * os.path.getsize(src))     # right size, wrong bytes
@@ -199,6 +201,103 @@ class Fetch(FetchBase):
         self.assertIn("the downloaded bytes have sha1", out)
 
 
+LONG_REL = "L\\" + "a" * 120 + "\\" + "b" * 120 + "\\f.bin"     # under any temp root: well over 260 characters
+
+
+def lp(p) -> str:
+    return PG._long(p)
+
+
+class LongPaths(FetchBase):
+    """Paths over 260 characters (207 CryoAI rows are > 240) with Windows long paths OFF in the process: the
+    long-path form is what makes the existence check, the temp file and the rename work."""
+
+    def setUp(self):
+        super().setUp()
+        self.put_box("Lab/Raw/L/f.bin", b"long path bytes")
+        self.raw_rows.append((LONG_REL, b"long path bytes", "box:Lab/Raw/L/f.bin"))
+        self.write_logs()
+        self.target = self.root / LONG_REL.replace("\\", os.sep)
+        self.assertGreater(len(str(self.target)), 260)
+        self.assertTrue(lp(self.target).startswith("\\\\?\\"))
+
+    def names(self, folder) -> list:
+        return sorted(os.listdir(lp(folder)))
+
+    def test_long_fetch_succeeds_and_leaves_no_temp(self):
+        rc, out, err = self.fetch(self.raw_log, "--prefix", "L")
+        self.assertEqual(rc, 0, out + err)
+        with open(lp(self.target), "rb") as f:
+            self.assertEqual(f.read(), b"long path bytes")
+        self.assertEqual(self.names(self.target.parent), ["f.bin"])
+
+    def test_long_existing_different_target_refused(self):
+        BF.makedirs(self.target.parent)
+        with open(lp(self.target), "wb") as f:
+            f.write(b"other bytes")
+        rc, out, _ = self.fetch(self.raw_log, "--prefix", "L")
+        self.assertEqual(rc, 2)
+        self.assertIn("exists with another sha1", out)
+        with open(lp(self.target), "rb") as f:
+            self.assertEqual(f.read(), b"other bytes")
+        self.assertEqual(self.names(self.target.parent), ["f.bin"])
+        self.assertFalse([c for c in self.rclone_calls() if c[0] == "copyto"])
+
+    def test_long_failed_download_leaves_no_part_file(self):
+        self.set_box(garble=["box:Lab/Raw/L/f.bin"])
+        rc, out, err = self.fetch(self.raw_log, "--prefix", "L")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("the downloaded bytes have sha1", out)
+        self.assertEqual(self.names(self.target.parent), [])
+
+    def test_deep_dest_root_missing_parents(self):
+        dest = self.tmp / ("d" * 100) / ("e" * 100)
+        BF.makedirs(dest)
+        rc, out, err = self.fetch(self.raw_log, "--prefix", "S1", "--prefix", "L", "--dest-root", dest)
+        self.assertEqual(rc, 0, out + err)
+        with open(lp(dest / LONG_REL.replace("\\", os.sep)), "rb") as f:
+            self.assertEqual(f.read(), b"long path bytes")
+        with open(lp(dest / "S1" / "raw" / "grid2-run3-1-001.mrc"), "rb") as f:
+            self.assertEqual(f.read(), b"renamed raw bytes")
+
+
+class TempFiles(FetchBase):
+    def test_existing_temp_name_never_reused_or_removed(self):
+        target = self.root / "S1" / "raw" / "grid2-run3-1-001.mrc"
+        target.parent.mkdir(parents=True)
+        other = target.with_name(f"{target.name}.{os.getpid()}.fetch_part")     # the name this process would use
+        other.write_bytes(b"someone else's file")
+        rc, out, _ = self.fetch(self.raw_log, "--prefix", "S1", do=False)
+        self.assertEqual(rc, 0)
+        self.assertIn("leftover temp files", out)
+        self.assertIn(str(other), out)
+        rc, out, _ = self.fetch(self.raw_log, "--prefix", "S1")
+        self.assertEqual(rc, 2)
+        self.assertIn("is already there (a leftover temp file?): not touched", out)
+        self.assertEqual(other.read_bytes(), b"someone else's file")
+        self.assertFalse(target.exists())
+        self.assertFalse([c for c in self.rclone_calls() if c[0] == "copyto"])
+
+    def test_rclone_partial_listed_never_removed(self):
+        d = self.root / "S2"
+        d.mkdir()
+        (d / "grid1-80011.tif.a1b2.partial").write_bytes(b"half")
+        rc, out, _ = self.fetch(self.raw_log, "--prefix", "S2", do=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("grid1-80011.tif.a1b2.partial", out)
+        rc, out, _ = self.fetch(self.raw_log, "--prefix", "S2")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((d / "grid1-80011.tif.a1b2.partial").read_bytes(), b"half")
+
+    def test_non_box_remote_and_reserved_names_refused(self):
+        self.raw_rows += [("S7\\x.txt", b"x", "gdrive:Lab/S7/x.txt"), ("S7\\NUL.txt", b"x", "box:Lab/S7/x.txt")]
+        self.write_logs()
+        rc, out, _ = self.fetch(self.raw_log, "--prefix", "S7", do=False)
+        self.assertEqual(rc, 2)
+        self.assertIn("'gdrive:Lab/S7/x.txt' is not a box: file path", out)
+        self.assertIn("reserved Windows name (NUL.txt)", out)
+
+
 class Known80012(FetchBase):
     def setUp(self):
         super().setUp()
@@ -294,7 +393,7 @@ class Guard(FetchBase):
         rc, out, _ = self.fetch(self.raw_log, do=False)
         self.assertEqual(rc, 2)
         self.assertIn("local_path has an empty, '.' or '..' part", out)
-        self.assertIn("is not an rclone file path", out)
+        self.assertIn("is not a box: file path", out)
         self.raw_log.write_text("local_path,bytes,sha1\nx,1,2\n", encoding="utf-8")
         rc, _, err = self.fetch(self.raw_log, do=False)
         self.assertEqual(rc, 2)

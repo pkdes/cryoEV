@@ -101,10 +101,14 @@ def box_roots(roots=PROTECTED_ROOTS) -> tuple:
     return tuple(dict.fromkeys(found))
 
 
+RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
 def rel_problem(rel) -> str | None:
     """Why `rel` is not a clean relative file path (a deletion log's local_path), or None. Refused: empty, a drive
-    or a leading separator, '.' / '..' / empty parts, ':' (a drive or an NTFS stream), control characters, and parts
-    ending in a space or a dot (Windows drops those, so the path would name another file)."""
+    or a leading separator, '.' / '..' / empty parts, ':' (a drive or an NTFS stream), control characters, parts
+    ending in a space or a dot (Windows drops those, so the path would name another file) and reserved device names
+    (CON, NUL, COM1, ... with or without an extension)."""
     s = str(rel or "")
     if not s.strip():
         return "is empty"
@@ -117,6 +121,8 @@ def rel_problem(rel) -> str | None:
             return "has an empty, '.' or '..' part"
         if part != part.rstrip(" ."):
             return "has a part ending in a space or a dot"
+        if part.split(".")[0].rstrip(" ").upper() in RESERVED:
+            return f"has a reserved Windows name ({part})"
     return None
 
 
@@ -159,18 +165,19 @@ def fetch_restore_problem(path, root, rel, logged) -> str | None:
         return f"{path} is not the logged place {want}"
     if os.path.lexists(_long(path)):
         return f"{path} exists: fetch never overwrites"
-    real_root = normalize(os.path.realpath(root))
-    ancestors = list(_existing_ancestors(normalize(path)))
-    real = normalize(os.path.realpath(ancestors[0])) if ancestors else None
+    real_root = normalize(os.path.realpath(_long(root)))
+    p = Path(normalize(path))
+    deepest = next((a for a in (p, *p.parents) if os.path.exists(_long(a))), None)   # long-path safe
+    real = normalize(os.path.realpath(_long(deepest))) if deepest is not None else None
     if real is None or not _under(real, real_root):
-        return f"{path}: its existing folder {ancestors[0] if ancestors else '(none)'} is not inside {root} " \
+        return f"{path}: its existing folder {deepest or '(none)'} is not inside {root} " \
                f"(real path {real}); the root must exist and no link may lead out of it"
     return None
 
 
 def _long(path) -> str:
-    """The \\?\ form of a long Windows path (lexists / exists fail on > 260 characters without it)."""
-    s = os.path.abspath(str(path))
-    if os.name == "nt" and len(s) > 240 and not s.startswith("\\\\"):
-        return "\\?\\" + s
-    return s
+    """`path` as a string, with the Windows long-path prefix (and its UNC form for a share) when it is over 240
+    characters: without LongPathsEnabled, lexists / isfile / open / rename fail or answer False on > 260 characters.
+    data_utils/longpath.py long_path()."""
+    from data_utils.longpath import long_path
+    return str(long_path(path))
