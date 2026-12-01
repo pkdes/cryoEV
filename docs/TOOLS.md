@@ -116,6 +116,24 @@ The live `<dest>` holds the **newest** copy of each file. A file that changed af
 
 Locks, temp files, `*.bak*`, logs, `gate/`, `run/`, `preview_raw/`, `*_thumbs/`, `demo_sources/` (copies of public demo tiles) and `backup/` (this tool's own state) are left out because they are regenerated or are copies of other data.
 
+## Fetch from Box: `python -m cryoev fetch` (`data_utils/box_fetch.py`)
+Brings back files that were deleted locally after their SHA-1 matched a Box file (the 2026-11-29 disk cleanup), **file by file**, from the deletion log. TODO #100.
+
+- **Deletion log:** a CSV with at least `local_path, bytes, sha1, box_copy` (the 2026-11-29 logs also have `deleted_at`). `local_path` is relative to the log's root, with backslashes. `box_copy` is the full rclone path (`box:<folder>/<name>`) of the Box file with that content; it was matched by content, so its name or folder may differ (no `.mrc` extension, a `-001` suffix, a shared copy of an identical file). Fetch copies exactly that file to exactly `local_path`.
+- **Config (private, never in the repo):** `~/.cryoev/fetch.json` or `$CJ_FETCH_CONFIG`:
+  `{"rclone": "<exe>", "box_roots": ["box:<folder>/", ...], "logs": [{"log": "<csv>", "root": "<folder>", "original": true}, ...]}`.
+  Only listed logs can be fetched from, and the root comes from here, never from the log. `original` marks a log of instrument originals (the raw log). `box_roots` (optional) limits where `box_copy` may point.
+- **Use:** `python -m cryoev fetch --log <csv> [--prefix <local path or session> ...] [--dest-root DIR] [--all] [--do]`. `--prefix` matches whole path parts (`20260827` is not `20260827-2`) and can be repeated. `--dest-root` restores under another folder (refused under the protected roots, inside the data folders or the repo).
+- **Plan (dry run, reads only):**
+  - already there with the log's sha1: skipped; anything else there: refused, never overwritten;
+  - logs with the same root are compared: another log with the same `local_path` and another sha1 means refused, unless exactly one side is the `original` log (its row is used);
+  - Box: each folder is listed once (`rclone lsjson --hash --hash-type sha1`). The file must be there with the log's size, and Box's stored SHA-1 must equal the log's; otherwise refused;
+  - the other logs' Box folders for the same local folder: a same-named file there with another SHA-1 means Box holds two versions, so refused (unless this log is the original). This is the `20260812\grid1-80012.tif` case: the local copy was corrupt (zeros) and was uploaded to the project folder, so its processed-log row matches its own Box copy (`20f05…`), while the lab raw folder holds the good original (`06fa61…`). The raw log has no row for it, so a fetch from the processed log is refused and names both copies.
+- **Fetch (`--do`):** `rclone copyto <box_copy> <target>.<pid>.fetch_part --tpslimit 8`, then the downloaded bytes' size and SHA-1 must equal both the log's and Box's, then a rename into place that never overwrites (a file that appeared meanwhile wins). A failed file leaves no temp file. The others still go; exit 2 when anything was refused or failed.
+- **Destination guard:** `data_utils/path_guard.py` `fetch_restore_problem` is the only exception to `protected_problem`. It allows a write under `Cryo-image-processing` (or another logged root) only for a clean relative `local_path` listed in that log, at exactly `<root>\<local_path>`, when nothing is there, with no link or junction leading out of the root, and never under Box. `import-raw`, `pull` and every other writer keep `protected_problem` unchanged.
+- **Box:** only `lsjson` and `copyto` (from Box to a local temp name), `--tpslimit 8`. Nothing on Box is written, moved or deleted.
+- **Tests:** `cryoev/tests/test_cli_fetch.py` (a fake rclone over a temp folder; no network).
+
 ## Nightly conversion mirror: `tools/mirror_conversions.py`
 Copies each **finished** conversion (`status.json` state `done`) from `<raw_tiles>` to the desktop share ("queue-share"), verified, and never deletes anything there:
 
@@ -198,6 +216,6 @@ The review server, review sandbox, history server and job monitor (and later the
 - **Writing timing-proof tests:** never assert a wall-clock bound on something load can slow. Block the slow part on an `Event` the test controls and assert the caller returned while it was still blocked; poll with a generous ceiling instead of a fixed `sleep`.
 
 ## Agent CLI: `python -m cryoev` (package `cryoev/`, not under `tools/`)
-- **What:** one entry point for agents (and people) to read the platform and make the few writes agents may make: `status`, `find` / `show` / `lineage`, `review progress` (counts only), `feedback list|status|reply`, `pull labels|predictions|results|dataset`, `register`, `predict new`. Thin wrappers over the registry, `jobs/predict_set.py`, `portal/feedback_store.py`, `tools/services.py` and the portal's read helpers.
+- **What:** one entry point for agents (and people) to read the platform and make the few writes agents may make: `status`, `find` / `show` / `lineage`, `review progress` (counts only), `feedback list|status|reply`, `pull labels|predictions|results|dataset`, `register`, `predict new`, `import-raw`, `fetch`. Thin wrappers over the registry, `jobs/predict_set.py`, `portal/feedback_store.py`, `tools/services.py` and the portal's read helpers.
 - **Writes:** a dry run unless `--do`; each `--do` appends a `requested` and a `result` line to `<CryoAI-laptop>/logs/agent_actions.jsonl` (the Admin page's "laptop CLI (unverified)" door). Never-automated actions are refused (exit 3).
 - **Guide:** [`AGENTS.md`](AGENTS.md). **Tests:** `cryoev/tests` (temp roots only; the `cryoev` suite of the test gate).

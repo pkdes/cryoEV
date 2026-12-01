@@ -11,6 +11,9 @@ under one. It closes the holes the plain abspath + string-prefix check had on Wi
   - case and / vs \\ (normcase)
   - links, junctions and 8.3 short names: the deepest existing ancestor is resolved with realpath, and
     each existing ancestor is compared with each existing root by os.path.samefile
+
+fetch_restore_problem() is the one narrow exception, for `cryoev fetch` only (data_utils/box_fetch.py): a file
+listed in a deletion log may be put back at exactly its logged place under the log's root, when nothing is there.
 """
 from __future__ import annotations
 
@@ -89,3 +92,85 @@ def protected_problem(path, roots=PROTECTED_ROOTS) -> str | None:
                 except OSError:
                     continue
     return None
+
+
+# ---------------------------------------------------------------- the one exception: `cryoev fetch` restores
+def box_roots(roots=PROTECTED_ROOTS) -> tuple:
+    """The Box roots among the protected ones, plus the current home's Box: never written, by fetch either."""
+    found = [r for r in roots if Path(r).name.lower() == "box"] + [Path.home() / "Box"]
+    return tuple(dict.fromkeys(found))
+
+
+def rel_problem(rel) -> str | None:
+    """Why `rel` is not a clean relative file path (a deletion log's local_path), or None. Refused: empty, a drive
+    or a leading separator, '.' / '..' / empty parts, ':' (a drive or an NTFS stream), control characters, and parts
+    ending in a space or a dot (Windows drops those, so the path would name another file)."""
+    s = str(rel or "")
+    if not s.strip():
+        return "is empty"
+    if any(ord(c) < 32 for c in s):
+        return "has a control character"
+    if ":" in s or s.startswith(("\\", "/")) or ntpath.splitdrive(s)[0]:
+        return "is not a relative path"
+    for part in s.replace("/", "\\").split("\\"):
+        if part in ("", ".", ".."):
+            return "has an empty, '.' or '..' part"
+        if part != part.rstrip(" ."):
+            return "has a part ending in a space or a dot"
+    return None
+
+
+def rel_native(rel) -> str:
+    """A log path (backslashes, as written on Windows) with this system's separator."""
+    return str(rel).replace("\\", os.sep).replace("/", os.sep)
+
+
+def rel_key(rel) -> str:
+    """A log path as compared: backslashes, case-folded (Windows names are case-insensitive)."""
+    return str(rel).replace("/", "\\").casefold()
+
+
+def fetch_restore_problem(path, root, rel, logged) -> str | None:
+    """The one narrow exception to protected_problem, for `cryoev fetch` only (docs/AGENTS.md rule 3): putting a
+    file that was deleted locally, after its Box copy was verified, back where it was. `root` is a deletion log's
+    root (from the fetch config, never from the log), `rel` the log's local_path, `logged` the set of rel_key()s of
+    that log's rows. Allowed only when ALL hold, else the reason:
+      - `rel` is clean (rel_problem) and listed in `logged`;
+      - `path` is exactly root/rel (after normalize());
+      - nothing is at `path` (lexists: a dangling link counts as there): a restore never overwrites;
+      - the real path of the deepest existing ancestor of `path` stays under the real `root` (no link, junction or
+        8.3 name leads out of it);
+      - neither `path` nor `root` is under Box, or a UNC / device path.
+    Every other write under a protected root stays refused by protected_problem (import-raw, pulls, the rest)."""
+    problem = rel_problem(rel)
+    if problem:
+        return f"{rel!r} {problem}"
+    if rel_key(rel) not in logged:
+        return f"{rel} is not a local_path in the deletion log: fetch restores only logged files"
+    for p in (path, root):
+        raw, problem = _strip_prefix(str(p))
+        if problem:
+            return f"{p} {problem}"
+        problem = protected_problem(raw, box_roots())
+        if problem:
+            return f"{problem} (Box is never written)"
+    want = normalize(os.path.join(str(root), rel_native(rel)))
+    if normalize(path) != want:
+        return f"{path} is not the logged place {want}"
+    if os.path.lexists(_long(path)):
+        return f"{path} exists: fetch never overwrites"
+    real_root = normalize(os.path.realpath(root))
+    ancestors = list(_existing_ancestors(normalize(path)))
+    real = normalize(os.path.realpath(ancestors[0])) if ancestors else None
+    if real is None or not _under(real, real_root):
+        return f"{path}: its existing folder {ancestors[0] if ancestors else '(none)'} is not inside {root} " \
+               f"(real path {real}); the root must exist and no link may lead out of it"
+    return None
+
+
+def _long(path) -> str:
+    """The \\?\ form of a long Windows path (lexists / exists fail on > 260 characters without it)."""
+    s = os.path.abspath(str(path))
+    if os.name == "nt" and len(s) > 240 and not s.startswith("\\\\"):
+        return "\\?\\" + s
+    return s
