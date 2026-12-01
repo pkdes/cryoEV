@@ -77,6 +77,9 @@ class UploadKeys(unittest.TestCase):
         src = (REG.parent / "portal" / "upload_sessions.py").read_text(encoding="utf-8")
         keys = re.search(r"^UPLOAD_KEYS = (\([^)]*\))", src, re.M).group(1)
         self.assertEqual(ast.literal_eval(keys), importers.UPLOAD_KEYS)
+        acq = re.search(r"^ACQ_KEYS = (\([^)]*\))", src, re.M).group(1)          # the carry list (#104)
+        self.assertEqual(ast.literal_eval(acq), importers.ACQ_KEYS)
+        self.assertEqual(set(importers.session_acquisition([])), set(importers.ACQ_KEYS))
         self.assertEqual(ast.literal_eval(re.search(r"^LOCK = (\"[^\"]+\")", src, re.M).group(1)),
                          importers.UPLOAD_LOCK)
 

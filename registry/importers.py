@@ -32,6 +32,10 @@ v2 (jobs and inputs, TRACKING_CONTRACT.md addendum):
 - list files are written with their record's line, under the registry lock (append files=, replace_files=True), so
   a refused line leaves no list behind; a list whose unchanged record already names it is only repaired if missing
   or different.
+- source gone (round 18, #105): a dataset whose source files are not local any more (counts_gap: the export COCO;
+  or image_list_gap: no split file / COCO) while its line has what that source gave keeps its registered record
+  whole, like a label-version dataset (only frozen -> trained is derived); a dataset with no line yet still gets
+  the null / gap record.
 
 Raw imaging (2026-11-05, additive; nothing in Cryo-image-processing is written):
 - grid: imaged_grids_master.csv fields (sample_label, project, prep_date, grid_type, replicate, glow_discharge,
@@ -43,6 +47,11 @@ Raw imaging (2026-11-05, additive; nothing in Cryo-image-processing is written):
   are left out too and shown as n_other / other_magnification. Parsed summaries are cached per file (mtime + size, and the
   parser's sha256) in `<registry>/cache/mdoc_summaries.json`: derived, safe to delete. Plus local_folder and
   sample_labels (sample_key.csv). No raw folder / no parser -> `acquisition_gap` says why.
+- raw gone (round 18, #104): when the raw metadata is not read at all (no session folder, no raw folder, no
+  .mdoc/.idoc, no parser) and the session has a line, its acquisition fields (ACQ_KEYS, incl. n_mdoc; for an
+  upload session the portal's top-level ones) are carried from that line, and acquisition_gap says so. Raw back:
+  recomputed, and the gap is gone (it is never carried). The mdoc cache drops an entry only when its session's raw
+  was read this run and the file is not there any more; a session whose raw is gone keeps its entries.
 - image: montage and source_file from the session MANIFEST row. A `YYYYMMDD-N` session's master rows are the ones
   whose key_source names that folder (validate.master_folder); they belong to that session only.
 
@@ -111,6 +120,9 @@ DEFAULT_LAYOUT = {"dir": RAW_DIR, "recursive": True}
 GRID_FIELDS = ("sample_label", "project", "prep_date", "grid_type", "replicate", "glow_discharge", "storage")
 HEADER_TIME = re.compile(r"\s+\d{1,2}-[A-Za-z]{3}-\d{2,4}\s+\d{1,2}:\d{2}(:\d{2})?\s*$")
 UPLOAD_KEYS = ("conversions", "details")  # session keys the portal owns (= portal/upload_sessions.py UPLOAD_KEYS)
+ACQ_KEYS = ("instrument", "magnification", "pixel_size_a", "defocus_um", "target_defocus_um", "dose", "voltage_kv",
+            "binning", "acq_dates", "n_mdoc", "n_imaging", "n_other", "other_magnification")   # = upload_sessions.py
+ACQ_CARRIED = "acquisition values kept from the last registry line"   # appended to acquisition_gap when carried
 UPLOAD_LOCK, UPLOAD_LOCK_WAIT = registry.UPLOAD_LOCK, 60.0   # = portal/upload_sessions.py LOCK
 
 
@@ -351,6 +363,7 @@ class MdocCache:
 
     def __init__(self, path, parser_sha256=None):
         self.path, self.files, self.seen = Path(path), {}, set()
+        self.read = set()                   # sessions whose raw was listed this run (their unseen entries are gone)
         self.parser_sha256 = parser_sha256
         self.parsed = self.hits = 0
         self.dirty = False
@@ -376,8 +389,14 @@ class MdocCache:
         self.dirty = True
         return s
 
+    def stale(self):
+        """Entries to drop: not seen, in a session whose raw was read this run (the file is gone from a raw folder
+        that is there). A session whose raw is not read (moved off this machine) keeps its entries (#104)."""
+        return {k for k in self.files if k not in self.seen and k.split("/", 1)[0] in self.read}
+
     def text(self):
-        files = {k: self.files[k] for k in sorted(self.seen) if k in self.files}   # files gone since: dropped
+        stale = self.stale()
+        files = {k: self.files[k] for k in sorted(self.files) if k not in stale}
         return json.dumps({"schema": MDOC_CACHE_SCHEMA, "parser_sha256": self.parser_sha256, "files": files},
                           separators=(",", ":")) + "\n"
 
@@ -476,6 +495,7 @@ class Importer:
         self.examples = defaultdict(list)
         self.excluded = Counter()
         self.lists = {}                     # registry-relative path -> text (written by write())
+        self.acq_unread = set()             # sessions whose raw metadata was not read at all (write() carries)
 
     def refuse(self, why, ident):
         self.refused[why] += 1
@@ -696,16 +716,21 @@ class Importer:
         if sid[:8] in EXCLUDED_SESSIONS:
             return {}
         if sdir is None:
+            self.acq_unread.add(sid)
             return {"acquisition_gap": "no local session folder: raw metadata not read"}
         lay = RAW_LAYOUT.get(sid, DEFAULT_LAYOUT)
         where = f"`{lay['dir']}/`" if lay["dir"] else "the session root" + (f" + `{lay['subdirs']}/`" if lay.get("subdirs") else "")
         files = raw_files(sdir, lay)
         if files is None:
+            self.acq_unread.add(sid)
             return {"acquisition_gap": f"no {where} folder: raw metadata not read"}
         if not files:
+            self.acq_unread.add(sid)
             return {"acquisition_gap": f"no .mdoc/.idoc in {where}"}
         if self.parser is None:
+            self.acq_unread.add(sid)
             return {"n_mdoc": len(files), "acquisition_gap": "canonical parser cryoem_core/metadata.py not found"}
+        self.mdoc_cache.read.add(sid)
         out, bad = [], 0
         for f in files:
             try:
@@ -768,6 +793,10 @@ class Importer:
                 created = f"{m[1]}-{m[2]}-{m[3]}T00:00:00"
             img_sha = self.export_stems.get(exp)
             mem = self.membership(did, exp, sf)
+            kept = self.kept_dataset(did, d, mem, er)
+            if kept is not None:
+                self.add("dataset", **kept)
+                continue
             counts = er.get("counts") or {"train": {"images": None}, "valid": {"images": None}}   # unknown, never 0
             self.add("dataset", id=did, created=created or "1970-01-01T00:00:00",
                      source={"kind": "roboflow_export", "id": exp or "unknown"}, export=exp, label_version=None,
@@ -795,15 +824,36 @@ class Importer:
                      status="finished" if r["model"] else "running",
                      note=None if r["local"] else "run folder not in the local cache")
 
+    def current_datasets(self):
+        if not hasattr(self, "_cur_datasets"):
+            self._cur_datasets = registry.current("dataset", self.root)
+        return self._cur_datasets
+
+    def kept_dataset(self, did, d, mem, er):
+        """Source gone (#105): the export's COCO (counts) or the split file / COCO (membership) is not local now but
+        the dataset's line has what it gave -> that record whole (only frozen -> trained derived), and no list text
+        from this run (the registered list stays). No line yet, or nothing the line has would be lost -> None (built
+        as usual; a line that never had counts or a list is simply rebuilt)."""
+        old = self.current_datasets().get(did)
+        if old is None:
+            return None
+        counts_gone = not er.get("counts") and not old.get("counts_gap")
+        list_gone = bool(mem.get("image_list_gap")) and bool(old.get("image_list"))
+        if not (counts_gone or list_gone):
+            return None
+        self.lists.pop(f"{LISTS}/{did}.tsv", None)
+        rec = {k: v for k, v in old.items() if k not in ("schema", "logged", "recorded_by", "via")}
+        if d["runs"] and rec.get("status") == "frozen":
+            rec["status"] = "trained"
+        return rec
+
     def lv_dataset(self, did, d):
         """A dataset built from a label version (data_utils/dataset_from_lv.py) keeps its own record: the registered
         one when its source.kind is label_version, else <cache>/training outputs/<did>/provenance.json
         `dataset_record`. Only the status is derived (frozen -> trained once it has runs), so an unchanged record
         compares equal and nothing is appended; membership() is never called for it. Its list is the folder's
         image_list.tsv, used only when it matches the record's image_list.sha256. -> record or None."""
-        if not hasattr(self, "_cur_datasets"):
-            self._cur_datasets = registry.current("dataset", self.root)
-        old = self._cur_datasets.get(did)
+        old = self.current_datasets().get(did)
         folder = self.cache / "training outputs" / did if self.cache else None
         if old and (old.get("source") or {}).get("kind") == "label_version":
             rec = dict(old)
@@ -1011,9 +1061,10 @@ class Importer:
         return n
 
     def write_mdoc_cache(self, dry_run=False):
-        """The parsed .mdoc/.idoc summaries next to the registry, when anything was parsed or dropped."""
+        """The parsed .mdoc/.idoc summaries next to the registry, when anything was parsed or dropped (MdocCache.stale).
+        Nothing seen (no raw read anywhere): the file is left as it is."""
         c = self.mdoc_cache
-        if dry_run or not (c.dirty or set(c.files) - c.seen) or not c.seen:
+        if dry_run or not (c.dirty or c.stale()) or not c.seen:
             return False
         registry._guard(self.root)
         registry._guard(c.path)
@@ -1076,6 +1127,8 @@ class Importer:
                     rec["blocked_reason"] = old["blocked_reason"]
             if entity == "session" and old:                       # the portal's upload keys (upload_sessions.py)
                 rec = dict(rec, **{k: old[k] for k in UPLOAD_KEYS if old.get(k) is not None and rec.get(k) is None})
+                if rid in self.acq_unread:                        # raw not read now: keep what the last line had
+                    rec = self.carry_acquisition(rec, old)
             files = self.list_files(rec)
             if old is not None:
                 full = registry.derive(entity, rec)
@@ -1109,6 +1162,17 @@ class Importer:
             appended["model (set-status production)"] += 1
         return appended
 
+
+    @staticmethod
+    def carry_acquisition(rec, old):
+        """Session whose raw metadata was not read this run (#104): ACQ_KEYS the new record lacks, from the last line
+        (lab-imported or the portal's top-level values). The gap says so; it is never carried itself, so a later
+        import that reads the raw recomputes everything and has no gap."""
+        kept = {k: old[k] for k in ACQ_KEYS if old.get(k) is not None and rec.get(k) is None}
+        if not kept:
+            return rec
+        gap = rec.get("acquisition_gap") or "raw metadata not read"
+        return dict(rec, **kept, acquisition_gap=f"{gap}; {ACQ_CARRIED}")
 
     def _restate_production(self, prod_id, who, cur) -> bool:
         """PRODUCTION is a seed for an empty or rebuilt registry, never an override (round 10, TODO #62): restate it

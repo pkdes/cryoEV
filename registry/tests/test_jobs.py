@@ -6,7 +6,11 @@
 - Revise-job progress equals a count made here from fixture edits/ (wrapper and bare forms; parts and SANDBOX
   skipped; a package that is `applied` does not make its job done).
 - `job new`: id collision refused; ready -> in_progress -> done moves lanes in the page model.
-- A temp copy of the real registry: import adds the v2 fields, re-import adds 0 lines, lv inputs, the page.
+- A temp copy of the real registry (lines + lists): import adds the v2 fields, re-import adds 0 lines, lv inputs,
+  the page. The v5 S1 counts hold whether its split file / COCO is local or not (round 18: source gone -> the
+  registered record is kept whole).
+- Source gone (#105): a dataset registered from a local split file keeps its record whole once the file is gone;
+  a dataset with no line still gets the unknown (null) record.
   JOBS_TEST_SHOTS=<folder> keeps 390 px and 1280 px screenshots of that page (Playwright + Edge/Chrome).
 """
 import contextlib
@@ -115,6 +119,28 @@ class PlantedSplitCsv(unittest.TestCase):
             self.assertIsNone(r["counts_trained"])
             self.assertIsNone(r["image_list"])
             self.assertIsNone(r["counts"]["train"]["images"])
+
+    def test_source_removed_keeps_record_whole(self):
+        res = importers.run(self.root, laptop=self.laptop, cache=self.cache, processing=None)
+        self.assertGreaterEqual(res["appended"]["dataset"], 1)
+        before = registry.current("dataset", self.root)
+        d = before[V5DS]
+        self.assertEqual(d["counts_trained"], self.EXPECTED)
+        lf = self.root / d["image_list"]["file"]
+        list_bytes = lf.read_bytes()
+        shutil.rmtree(self.cache / "training images" / V5S1)             # split file gone (copy on Box)
+        imp = importers.Importer(self.root, laptop=self.laptop, cache=self.cache, processing=None).scan()
+        self.assertEqual(sum(imp.write().values()), 0)                    # nothing appended, nothing rewritten
+        self.assertEqual(registry.current("dataset", self.root), before)
+        self.assertEqual(lf.read_bytes(), list_bytes)
+        self.assertNotIn(d["image_list"]["file"], imp.lists)
+        # control: the record the importer builds without the old line is the unknown one (what would be written)
+        imp.out, imp._cur_datasets = [], {}
+        imp.exports_datasets_runs()
+        fresh = next(r for e, r in imp.out if e == "dataset" and r["id"] == V5DS)
+        self.assertIsNone(fresh["counts_trained"])
+        self.assertIn("image_list_gap", fresh)
+        self.assertEqual(fresh["classes"], [])
 
 
 @unittest.skipUnless(REAL_CSV and REAL_CSV.exists(), "real v5 S1 split_assignment.csv not found")
@@ -331,6 +357,8 @@ class RealRegistryCopy(unittest.TestCase):
         cls.root.mkdir()
         for f in REAL_REG.glob("*.jsonl"):                   # never append to the real registry
             shutil.copy2(f, cls.root / f.name)
+        if (REAL_REG / "lists").is_dir():                    # a registry copy includes its image lists: a dataset
+            shutil.copytree(REAL_REG / "lists", cls.root / "lists")   # whose source is gone keeps its list (#105)
         cls.real_sizes = {f.name: f.stat().st_size for f in REAL_REG.glob("*.jsonl")}
         cls.real_lists = sorted(p.name for p in (REAL_REG / "lists").glob("*")) if (REAL_REG / "lists").is_dir() else None
         cls.first = importers.run(cls.root)
@@ -348,7 +376,9 @@ class RealRegistryCopy(unittest.TestCase):
         self.assertEqual(self.real_sizes, {f.name: f.stat().st_size for f in REAL_REG.glob("*.jsonl")})
         now = sorted(p.name for p in (REAL_REG / "lists").glob("*")) if (REAL_REG / "lists").is_dir() else None
         self.assertEqual(self.real_lists, now)
-        self.assertTrue((self.root / "lists" / f"{V5DS}.tsv").is_file())
+        lf = self.root / "lists" / f"{V5DS}.tsv"
+        self.assertTrue(lf.is_file())
+        self.assertEqual(importers.sha256_file(lf), self.cur[V5DS]["image_list"]["sha256"])   # list and record agree
 
     def test_reimport_adds_nothing(self):
         self.assertEqual(sum(self.second["appended"].values()), 0, self.second["appended"])
