@@ -736,6 +736,48 @@ def unsure_banner(cfg, res: dict, ps: dict, st: dict) -> str:
             f'{esc("They are not in the EV counts until you accept them.")}</p>{link}</div>')
 
 
+GROUP_TEXT_MAX = 300       # characters of one group note / reject reason on the page (the full text is the title)
+GROUP_MONTAGES_MAX = 3     # montage notes listed under a sample; the rest are counted
+
+
+def _words(w) -> str:
+    """One group's words ({note?: {text}, reject?: {reason, note?}}, annotation/review_groups.py) -> plain text."""
+    if not isinstance(w, dict):
+        return ""
+    parts = []
+    rej = w.get("reject") if isinstance(w.get("reject"), dict) else None
+    if rej:
+        why = " ".join(str(rej.get("reason") or "").split())
+        extra = " ".join(str(rej.get("note") or "").split())
+        parts.append("Rejected" + (f": {why}" if why else "") + (f" ({extra})" if extra else ""))
+    note = w.get("note") if isinstance(w.get("note"), dict) else None
+    text = " ".join(str((note or {}).get("text") or "").split())
+    if text:
+        parts.append(f"Note: {text}")
+    return " · ".join(parts)
+
+
+def group_line(s: dict) -> str:
+    """TODO #75: the sample's group note / reject reason (results.json samples[label].group, results/compute.py) as a
+    second line under the sample name; '' without one. Free text from reviewers: escaped, cut to GROUP_TEXT_MAX."""
+    g = s.get("group")
+    if not isinstance(g, dict):
+        return ""
+    bits = [_words(g)]
+    mont = g.get("montages") if isinstance(g.get("montages"), dict) else {}
+    shown = [(str(m), _words(w)) for m, w in sorted(mont.items(), key=lambda kv: str(kv[0]))]
+    shown = [(m, t) for m, t in shown if t]
+    bits += [f"{m}: {t}" for m, t in shown[:GROUP_MONTAGES_MAX]]
+    if len(shown) > GROUP_MONTAGES_MAX:
+        bits.append(f"+{len(shown) - GROUP_MONTAGES_MAX} more montage notes")
+    full = " · ".join(b for b in bits if b)
+    if not full:
+        return ""
+    cut = full if len(full) <= GROUP_TEXT_MAX else full[:GROUP_TEXT_MAX - 1].rstrip() + "…"
+    title = f' title="{esc(full, quote=True)}"' if cut != full else ""
+    return f'<small class="cj-results-sub cj-results-group"{title}>{esc(cut)}</small>'
+
+
 def sample_table(res: dict) -> str:
     samples = res["samples"]
     if not samples:
@@ -752,7 +794,7 @@ def sample_table(res: dict) -> str:
         n_img, n_rev = int(s.get("n_images") or 0), int(s.get("n_reviewed") or 0)
         n_rej, n_low = int(s.get("n_rejected") or 0), int(s.get("n_low_conf") or 0)
         gone = bool(s.get("all_rejected"))
-        cells = [f'<th scope="row" data-label="Sample" class="cj-results-sname">{esc(str(label))}</th>',
+        cells = [f'<th scope="row" data-label="Sample" class="cj-results-sname">{esc(str(label))}{group_line(s)}</th>',
                  td("Images", fint(n_img), k="n_images",
                     sub="All images rejected" if gone else (f"{n_rej} rejected" if n_rej else None)),
                  td("Reviewed", f"{n_rev} / {n_img}", k="n_reviewed"),
