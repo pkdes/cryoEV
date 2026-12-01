@@ -11,6 +11,7 @@ from portal.modules.data.records import (
     MAX_JSON_BYTES, SCHEMA, SET_KIND_NAMES, class_names, _dict, entity_href, find_set, format_number, grid_sort_key,
     image_count_of, is_contained, lineage_href, _list, _number, package_images_for, plural, ref_hidden, review_note,
     session_images, set_images, set_is_visible, short_date, split_counts, status_tags, status_word, _text, _when)
+from portal import upload_sessions as US
 from portal.modules.data.details import (
     acquisition_fields, dataset_images, evenly_spaced, field, grid_images, hide_private, present, replaced_by,
     thumbnails)
@@ -611,7 +612,7 @@ class Lineage:
         if self.admin:
             fields += present(field("Folder", _text(rec.get("local_folder"))))
         gap = _text(rec.get("acquisition_gap"))
-        note = f"Acquisition details are not available: {gap}" if gap else None
+        note = US.CARRIED_NOTE if US.acquisition_carried(rec) else             f"Acquisition details are not available: {gap}" if gap else None
         return f"Session {nid}", status_tags(rec), fields, [], note
 
 

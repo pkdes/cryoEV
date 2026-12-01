@@ -168,7 +168,8 @@ def detail_session(records, record, page=None, viewer=None) -> dict:
     acq, from_upload = record, False
     if not US.has_acquisition(record) and US.upload_acquisition(record):
         acq, from_upload = {**record, **US.upload_acquisition(record)}, True
-    elif US.is_upload_session(record) and not record.get("local_folder") and US.has_acquisition(record):
+    elif US.is_upload_session(record) and US.has_acquisition(record) and (
+            not record.get("local_folder") or US.acquisition_is_upload(record)):
         from_upload = True                               # a session the portal made: its summary is the upload's
     fields = acquisition_fields(acq, files)
     if from_upload:
@@ -194,6 +195,7 @@ def detail_session(records, record, page=None, viewer=None) -> dict:
             "instrument", "magnification", "pixel_size_a", "defocus_um", "dose", "voltage_kv", "binning",
             "acq_dates", "n_mdoc", "n_imaging", "n_other", "other_magnification")},
         gap=None if from_upload else _text(record.get("acquisition_gap")), upload=upload,
+        gap_carried=not from_upload and US.acquisition_carried(record),
         images_word="processed" if lab_files or not files else "from the upload",
         analyses=session_analyses(records, sid, viewer) if viewer is not None else [])
     if page is None:

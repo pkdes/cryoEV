@@ -6,7 +6,12 @@ raw .mdoc/.idoc (canonical cryoem_core parse_metadata), image montage / source_f
   and the parser folder are unchanged afterwards; the per-file cache re-parses only a changed file.
 - A temp copy of the real registry (skipped when not present): 20260827-2 tiles all get their grid; grids match
   master rows read here with csv; 20261027 instrument / mag / px / defocus match an independent regex read of
-  the raw .mdoc (no parse_metadata); nothing removed from any existing record; re-import adds 0; the page builds.
+  the raw .mdoc (no parse_metadata); nothing removed or changed in any existing record (all differences reported
+  at once, short allowlist); sessions without raw keep their last line's acquisition fields; the mdoc cache keeps
+  every entry; re-import adds 0; the page builds.
+- Raw gone (round 18, #104, RawGone): raw moved off -> fields carried; raw back -> recomputed, gap cleared; upload
+  session's top-level fields kept; cache entries of a session without raw kept (control: an emptied carry list
+  loses the fields; a file gone from a raw folder that is read is dropped from the cache).
   Real sample labels and scope names are read from the workspace at test time, never written here.
 """
 import csv
@@ -19,6 +24,7 @@ import statistics
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REG = Path(__file__).resolve().parents[1]
@@ -255,6 +261,137 @@ class SyntheticRaw(unittest.TestCase):
             self.assertEqual(validate.check_record(r, sch), [], r["id"])
 
 
+@unittest.skipUnless(PARSER, "canonical parser cryoem_core/metadata.py not found")
+class RawGone(unittest.TestCase):
+    """Round 18 (#104): raw moved off the machine -> the session keeps its last line's acquisition fields; raw back ->
+    recomputed, gap cleared. The mdoc cache keeps the entries of a session whose raw is gone. 20990101 gets a raw
+    .mdoc of its own here, so one session's raw is still read (the cache is rewritten) while the other's is gone."""
+    SID = "20990101-2"
+    UPLOAD = "20990105"                     # no local folder: its line is the portal's (top-level acquisition)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.proc, self.root = t / "proc", t / "registry"
+        for d in ("CryoAI-laptop", "CryoAI/training images", "CryoAI/training outputs"):
+            (t / d).mkdir(parents=True)
+        self.kw = dict(laptop=t / "CryoAI-laptop", cache=t / "CryoAI", processing=self.proc)
+        build_proc(self.proc)
+        self.other = self.proc / "20990101" / RAW / "grid1-pos1.mrc.mdoc"
+        w(self.other, header() + zsec(0, 11000, 7.362, -4.0, 3.6, "09:00:00"))
+        registry.append({"schema": "session/1", "id": self.UPLOAD, "date": "2099-01-05", "status": "processed",
+                         "instrument": "Glacios", "magnification": [11000], "pixel_size_a": [7.362], "n_mdoc": 20,
+                         "conversions": [{"id": f"{self.UPLOAD}_a1b2c3", "uploaded_by": "adv", "grids": [2],
+                                          "n_tiles": 3}],
+                         "recorded_by": "portal/upload_sessions.py"}, self.root)
+        self.run_import()
+        self.first = registry.current(root=self.root)
+        self.raw = self.proc / self.SID / RAW
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_import(self):
+        return importers.run(self.root, parser=CountingParser(), **self.kw)
+
+    def session(self, sid=None):
+        return registry.current("session", self.root)[sid or self.SID]
+
+    def cache_keys(self):
+        return set(json.loads((self.root / importers.MDOC_CACHE).read_text(encoding="utf-8"))["files"])
+
+    def move_raw_off(self):
+        self.raw.rename(self.raw.with_name("raw moved to Box"))
+
+    def test_raw_removed_carried_then_restored_recomputed(self):
+        s1 = self.first[self.SID]
+        self.assertEqual((s1["n_mdoc"], s1["defocus_um"]["max"]), (4, -2.0))
+        self.assertNotIn("acquisition_gap", s1)
+        self.move_raw_off()
+        self.assertEqual(self.run_import()["appended"]["session"], 1)       # only the gap note is new
+        s2 = self.session()
+        for k in importers.ACQ_KEYS:
+            self.assertEqual(s2.get(k), s1.get(k), k)
+        self.assertIn("no `2. Raw images/` folder", s2["acquisition_gap"])
+        self.assertIn(importers.ACQ_CARRIED, s2["acquisition_gap"])
+        self.assertEqual(sum(self.run_import()["appended"].values()), 0)   # rerun: nothing new
+        # raw back, with one value changed: recomputed from the raw, not carried, and no gap
+        self.raw.with_name("raw moved to Box").rename(self.raw)
+        f = self.raw / "grid5-pos1.mrc.mdoc"
+        f.write_text(f.read_text(encoding="utf-8").replace("Defocus = -2.0", "Defocus = -1.0"), encoding="utf-8")
+        imp = importers.Importer(self.root, parser=CountingParser(), **self.kw).scan()
+        imp.write(dry_run=True)
+        removed, changed, blocking = imp.field_diff()             # the register guard's view: a gap clearing is fine
+        self.assertEqual([(e, i, k) for e, i, k, _, _ in removed], [("session", self.SID, "acquisition_gap")])
+        self.assertEqual(blocking, [])
+        self.assertIn(("session", self.SID, "defocus_um"), [(e, i, k) for e, i, k, _, _ in changed])
+        self.run_import()
+        s3 = self.session()
+        self.assertNotIn("acquisition_gap", s3)
+        self.assertEqual((s3["n_mdoc"], s3["defocus_um"]["max"], s3["instrument"]), (4, -1.0, "Scope"))
+
+    def test_every_file_unreadable_is_carried(self):
+        """Raw there but no file parses (cache miss): nothing was read, so the last line's values stay (control: one
+        readable file -> recomputed from it, no carry)."""
+        s1 = self.first[self.SID]
+
+        def broken(path):
+            if self.SID in path:
+                raise ValueError("unreadable")
+            return PARSER(path)
+        (self.root / importers.MDOC_CACHE).unlink()
+        importers.run(self.root, parser=broken, **self.kw)
+        s2 = self.session()
+        for k in importers.ACQ_KEYS:
+            self.assertEqual(s2.get(k), s1.get(k), k)
+        self.assertIn("all 4 .mdoc/.idoc files unreadable", s2["acquisition_gap"])
+        self.assertIn(importers.ACQ_CARRIED, s2["acquisition_gap"])
+
+        def one_readable(path):
+            if self.SID in path and "pos1" not in path:
+                raise ValueError("unreadable")
+            return PARSER(path)
+        (self.root / importers.MDOC_CACHE).unlink()
+        importers.run(self.root, parser=one_readable, **self.kw)
+        s3 = self.session()
+        self.assertEqual((s3["n_imaging"], s3["magnification"]), (1, [11000]))        # from grid5-pos1 alone
+        self.assertNotIn(importers.ACQ_CARRIED, s3["acquisition_gap"])
+
+    def test_control_without_carry_fields_are_lost(self):
+        """The check above can see a loss: with the carry list emptied the same move drops the fields."""
+        self.move_raw_off()
+        with mock.patch.object(importers, "ACQ_KEYS", ()):
+            self.run_import()
+        s = self.session()
+        self.assertFalse([k for k in importers.ACQ_KEYS if k in s])
+        self.assertNotIn(importers.ACQ_CARRIED, s["acquisition_gap"])
+
+    def test_upload_session_top_level_kept(self):
+        s = self.session(self.UPLOAD)
+        self.assertEqual((s["instrument"], s["magnification"], s["pixel_size_a"], s["n_mdoc"]),
+                         ("Glacios", [11000], [7.362], 20))
+        self.assertEqual(s["conversions"][0]["id"], f"{self.UPLOAD}_a1b2c3")
+        self.assertIn("no local session folder", s["acquisition_gap"])
+        self.assertIn(importers.ACQ_CARRIED, s["acquisition_gap"])
+
+    def test_mdoc_cache_keeps_sessions_without_raw(self):
+        before = self.cache_keys()
+        self.assertEqual(len([k for k in before if k.startswith(self.SID + "/")]), 4)
+        self.move_raw_off()
+        w(self.other, self.other.read_text(encoding="utf-8") + "\n")         # a changed file: the cache is rewritten
+        imp = importers.Importer(self.root, parser=CountingParser(), **self.kw).scan()
+        self.assertEqual(imp.mdoc_cache.parsed, 1)
+        imp.write()
+        self.assertEqual(self.cache_keys(), before)                          # 20990101-2's 4 entries kept
+        # control: a file gone from a raw folder that IS read is dropped
+        self.other.unlink()
+        w(self.other.with_name("grid1-pos2.mrc.mdoc"), header() + zsec(0, 11000, 7.362, -4.0, 3.6, "09:30:00"))
+        self.run_import()
+        after = self.cache_keys()
+        self.assertNotIn(self.other.relative_to(self.proc).as_posix(), after)
+        self.assertEqual(after - before, {"20990101/" + RAW + "/grid1-pos2.mrc.mdoc"})
+
+
 class Helpers(unittest.TestCase):
     def test_acq_time_and_scope(self):
         self.assertEqual(importers.acq_time("27-Oct-2026  16:27:27"), "2026-10-27T16:27:27")
@@ -334,6 +471,14 @@ def regex_mdoc(path):
     return scope, secs
 
 
+def record_diff(old, cur, allowed):
+    """importers.record_diff as readable lines: ([removed], [changed])."""
+    removed, changed = importers.record_diff(old, cur, allowed)
+    return ([f"{i}: record removed" if k is None else f"{e} {i}.{k} removed (was {json.dumps(v)[:80]})"
+             for e, i, k, v, _ in removed],
+            [f"{e} {i}.{k}: {json.dumps(v)[:80]} -> {json.dumps(n)[:80]}" for e, i, k, v, n in changed])
+
+
 @unittest.skipUnless(REAL_REG and REAL_REG.is_dir() and PROC and PARSER, "real registry / processing root not found")
 class RealRegistryCopy(unittest.TestCase):
     @classmethod
@@ -345,6 +490,11 @@ class RealRegistryCopy(unittest.TestCase):
             shutil.copy2(f, cls.root / f.name)
         if (REAL_REG / "lists").is_dir():
             shutil.copytree(REAL_REG / "lists", cls.root / "lists")
+        cache = REAL_REG / importers.MDOC_CACHE                  # the mdoc cache too: its entries must survive
+        cls.cache_before = json.loads(cache.read_text(encoding="utf-8")) if cache.is_file() else None
+        if cls.cache_before is not None:
+            (cls.root / importers.MDOC_CACHE).parent.mkdir(parents=True)
+            shutil.copy2(cache, cls.root / importers.MDOC_CACHE)
         cls.real_sizes = {f.name: f.stat().st_size for f in REAL_REG.glob("*.jsonl")}
         cls.old = registry.current(root=cls.root)
         cls.first = importers.run(cls.root)
@@ -412,9 +562,10 @@ class RealRegistryCopy(unittest.TestCase):
         self.assertEqual(s["magnification"], sorted(mags))
         self.assertEqual(s["n_mdoc"], len(list(raw.glob("*.mdoc"))))
 
-    # Sessions with raw .mdoc/.idoc on this laptop on 2026-11-06 (8 of 9 local session folders; 20260804's
-    # `1. Raw-mrc/` was moved off the laptop, so it is a gap, not a bug). A floor: it only ever goes up.
-    RAW_SESSIONS_FLOOR = 8
+    # Sessions with raw .mdoc/.idoc on this laptop. 2026-11-06: 8 of 9 local session folders (20260804's
+    # `1. Raw-mrc/` was moved off). 2026-11-29: raw of 20260727-20261012 moved to Box, leaving 20261021 and 20261027
+    # (round 18, #104): their records keep the acquisition fields of their last line (checked below).
+    RAW_SESSIONS_FLOOR = 2
 
     def test_coverage_all_local_sessions(self):
         """Every local session folder (excluded one aside) is either fully covered (raw metadata on disk ->
@@ -430,10 +581,30 @@ class RealRegistryCopy(unittest.TestCase):
                                 "If raw data was moved off on purpose, lower RAW_SESSIONS_FLOOR and note the session")
         for sid in gaps:
             self.assertIn("acquisition_gap", self.cur[sid], f"{sid} has no raw .mdoc/.idoc and no acquisition_gap (gap sessions: {gaps})")
+        # raw gone: the acquisition fields of the last line stay (#104); not vacuous: some gap session had them
+        had = [sid for sid in gaps if any(k in self.old.get(sid, {}) for k in importers.ACQ_KEYS)]
+        self.assertTrue(had, f"no session without raw had acquisition fields before (gap sessions: {gaps})")
+        for sid in had:
+            for k in importers.ACQ_KEYS:
+                self.assertEqual(self.cur[sid].get(k), self.old[sid].get(k), f"{sid}.{k} not kept from the last line")
+            self.assertIn(importers.ACQ_CARRIED, self.cur[sid]["acquisition_gap"], sid)
         for sid in has_raw:
             s = self.cur[sid]
             self.assertNotIn("acquisition_gap", s, sid)
             self.assertTrue(s["instrument"] and s["magnification"] and s["n_mdoc"], sid)
+
+    def test_mdoc_cache_keeps_sessions_without_raw(self):
+        """#104: an import over the registry whose sessions mostly lack raw keeps every cached summary (the cache is
+        only valid for the parser that wrote it: a parser change re-parses, so the check needs the same parser)."""
+        before = self.cache_before
+        if before is None or before.get("parser_sha256") != importers.sha256_file(importers.parser_path(PROC)):
+            self.skipTest("no real mdoc cache, or it was written by another parser version")
+        after = json.loads((self.root / importers.MDOC_CACHE).read_text(encoding="utf-8"))
+        lost = sorted(set(before["files"]) - set(after["files"]))
+        self.assertEqual(lost, [], f"{len(lost)} cache entries dropped")
+        gone = {k.split("/", 1)[0] for k in before["files"]} - {sid for sid in self.cur if (PROC / sid).is_dir() and
+                importers.raw_files(PROC / sid, importers.RAW_LAYOUT.get(sid, importers.DEFAULT_LAYOUT))}
+        self.assertTrue(gone, "control: some cached session has no raw now")
 
     def test_no_scope_serial_or_site_anywhere(self):
         """The raw header names a serial and a site: neither may reach a record or the cache (read here, not
@@ -448,26 +619,36 @@ class RealRegistryCopy(unittest.TestCase):
         for t in serial + [site]:
             self.assertNotIn(t, text)
 
+    def allowed_change(self, i, k, v, nv):
+        """The known corrections: image grid null -> Grid# (20260827-2), and 20260827 losing the slots its master
+        rows give to 20260827-2 (moved, not lost)."""
+        if (i, k) == ("20260827", "session_grids"):
+            second = self.cur["20260827-2"].get("session_grids") or {}
+            return isinstance(nv, dict) and {**nv, **second} == v and not set(nv) & set(second)
+        return (k == "grid" and v is None and self.cur[i].get("session") == "20260827-2"
+                and isinstance(nv, str) and re.fullmatch(r"\d{4,}", nv) is not None)
+
     def test_additive_only(self):
-        """Every existing field keeps its value. Allowed: image grid null -> Grid# (20260827-2), and 20260827
-        losing the slots its master rows give to 20260827-2 (a correction)."""
-        changed = []
-        for i, old in self.old.items():
-            new = self.cur[i]
-            for k, v in old.items():
-                if k in ("logged", "recorded_by"):
-                    continue
-                self.assertIn(k, new, f"{i}: field {k} removed")
-                if new[k] != v:
-                    changed.append((i, k, v, new[k]))
-        second = self.cur["20260827-2"]["session_grids"]
-        for i, k, v, nv in changed:
-            if (i, k) == ("20260827", "session_grids"):
-                self.assertEqual({**nv, **second}, v)                       # moved, not lost
-                self.assertFalse(set(nv) & set(second))
-                continue
-            self.assertEqual((k, v, self.cur[i]["session"]), ("grid", None, "20260827-2"), i)
-            self.assertRegex(nv, r"^\d{4,}$")
+        """Every existing record and field keeps its value, every entity: all differences (record or field removed,
+        value changed) are collected and reported in one failure, except allowed_change's known corrections."""
+        removed, changed = record_diff(self.old, self.cur, self.allowed_change)
+        self.assertEqual((removed, changed), ([], []),
+                         f"{len(removed)} removed, {len(changed)} changed:\n" + "\n".join(removed + changed))
+
+    def test_additive_check_control(self):
+        """Control: record_diff sees a removed field, a changed value and a removed record in one pass, and the
+        allowlist passes only its own shape."""
+        some = next(i for i, r in self.cur.items() if r["schema"] == "image/1" and r.get("session") == "20260827-2")
+        self.assertTrue(self.allowed_change(some, "grid", None, "26103"))
+        self.assertFalse(self.allowed_change(some, "grid", "26103", "26104"))          # a real change
+        self.assertFalse(self.allowed_change(some, "session", None, "26103"))          # another field
+        old = {"a": {"schema": "session/1", "id": "a", "x": 1, "y": 2, "logged": "t1"},
+               "b": {"schema": "grid/1", "id": "b"}}
+        new = {"a": {"schema": "session/1", "id": "a", "x": 3, "logged": "t2", "z": 9}}
+        removed, changed = record_diff(old, new, lambda *a: False)
+        self.assertEqual(removed, ["session a.y removed (was 2)", "b: record removed"])
+        self.assertEqual(changed, ["session a.x: 1 -> 3"])
+        self.assertEqual(record_diff(old, new, lambda i, k, v, nv: k == "x")[1], [])
 
     def test_page_builds_and_excluded_session_absent(self):
         html = self.page.read_text(encoding="utf-8")

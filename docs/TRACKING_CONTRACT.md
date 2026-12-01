@@ -155,7 +155,8 @@ Registry style follows `batches.jsonl` ([INFERENCE_CHECK.md](INFERENCE_CHECK.md)
   - Per-image stats (`magnification`, `pixel_size_a`, `defocus_um`, `target_defocus_um`, `binning`, `dose`) use imaging images only: magnification ≥ 5,000x, atlas files (name contains `atlas`) left out. Low-mag and search maps are counted as `n_other` with `other_magnification`. `dose` uses ExposureDose > 0 only (0 = not calibrated: 20260804 has none).
   - `n_mdoc` counts `.mdoc` and `.idoc` files, atlas included. `acq_dates` is the scope clock and may fall on the next day (20260827-2 ran on 2026-08-28).
   - No raw folder, no files or no parser: `acquisition_gap` says why.
-- **Cache:** `<registry>/cache/mdoc_summaries.json` holds the parsed per-file summaries, keyed by path + mtime + size and the parser's sha256. It is derived: safe to delete (the next import re-parses) and not backed up.
+  - Raw gone (round 18): when the raw is not read at all and the session has a line, the acquisition fields (`importers.ACQ_KEYS`, incl. `n_mdoc`, and the portal's top-level ones for an upload session) are carried from that line, and `acquisition_gap` ends "acquisition values kept from the last registry line". When the raw is back they are recomputed and the gap goes.
+- **Cache:** `<registry>/cache/mdoc_summaries.json` holds the parsed per-file summaries, keyed by path + mtime + size and the parser's sha256. It is derived: safe to delete (the next import re-parses) and not backed up. An entry is dropped only when its session's raw was read and the file is gone; a session whose raw is not read keeps its entries.
 - **Prediction review packages** (`base_kind: prediction_set`, data.js `source: prediction_set:<ps_id>`): validate checks `<CryoAI-laptop>/predict/<ps_id>/`; the importer leaves their registry lines to their builder.
 
 ## Open questions (user)
@@ -208,6 +209,7 @@ Answered on 2026-10-30, see the Registry section: 1 (per-entity files), 2 (sessi
   - Dataset membership comes from the split file's `split` column (never `source_split`, never `roboflow_image.split`), minus `DROPPED-*` rows; with no split file, from the export's split folders.
   - The list is written to `<registry>/lists/<dataset>.tsv` (`stem\tsplit`, sorted; rewritten only when it changes). `not_listed` gives the reason counts (`excluded_session`, `not_in_registry`), never the excluded ids.
   - No local data: `image_list`, `counts_trained` and `counts_listed` are null, and `counts.*.images` is null with `counts_gap` ("unknown", never 0).
+  - Source gone (round 18): when the split file / COCO is no longer local but the dataset's registered line has what it gave (a list, counts), that record is kept whole (only frozen → trained), as for a label-version dataset; its list file stays as written. Only a dataset with no line gets the null record.
   - `inputs`: label_version gets `base` (version.json `base`) and `edits` (`pkg`); dataset gets `source`; model gets `train_data` and `init_weights` (`init_from`).
   - One revise job per top-level review package (no `_partN`, no `SANDBOX_*`). Its id is `ids.job_id(<built date>, <package>)`, with `where: app`, `package`, `port` 8766. `progress.done` counts `edits/*.json` whose `edit.reviewed` is true (wrapper or bare form), out of `n_images`.
   - The job status is `in_progress` if any record has decisions or `reviewed`, else `ready`. The package's `applied` status is never mapped to done. An explicit set-status line (with its `blocked_reason`) is kept.

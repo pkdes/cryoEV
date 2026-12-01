@@ -7,6 +7,9 @@ decision, `set-status <model> production --who <user>`, never stamped with an ag
 that would follow (its output is not checked in a dry run).
 --do: `registry/registry.py import` (append-only), then `registry/history_page.py`, which REGENERATES
 <registry>/history.html (the whole file is rewritten).
+Removal guard (round 18): the dry run also prints, per entity.field, what the new lines would remove or change against
+the current ones (importers.record_diff). A removal other than a `*_gap` reason going away (importers.removal_ok)
+makes the dry run say refused and --do refuse before importing, unless --allow-removals is given.
 """
 from __future__ import annotations
 
@@ -16,6 +19,8 @@ from cryoev import common as CM
 def add(sub):
     p = sub.add_parser("register", help="registry import + regenerate the history page (dry run unless --do)")
     CM.write_flags(p)
+    p.add_argument("--allow-removals", action="store_true",
+                   help="import even when the new lines would remove fields from current records")
     p.set_defaults(func=run)
 
 
@@ -38,6 +43,20 @@ def production_restatement(importers, reg, root, imp) -> str | None:
     return prod_id if any(e == "model" and r.get("id") == prod_id for e, r in imp.out) else None
 
 
+def field_report(I, imp, allow) -> int:
+    """Print the dry write's field diff (after imp.write(dry_run=True)); -> 2 when it would remove fields and
+    removals are not allowed, else 0."""
+    removed, changed, blocking = imp.field_diff()
+    print(f"   field diff vs the current lines: {len(removed)} removed, {len(changed)} changed")
+    for line in I.diff_summary(removed, changed):
+        print(f"     {line}")
+    if blocking and not allow:
+        print(f"   REFUSED: {len(blocking)} field(s) would be removed from current records (above). Check why (a "
+              f"source moved off this machine?); pass --allow-removals to import anyway.")
+        return 2
+    return 0
+
+
 def run(a) -> int:
     root = CM.registry_root()
     page = root / "history.html"
@@ -57,11 +76,18 @@ def run(a) -> int:
         if prod:
             print(f"   would restate production for {prod} as recorded by the user ({I.PRODUCTION[1]}): one "
                   f"set-status line, never stamped with an agent")
+        rc = field_report(I, imp, a.allow_removals)
         print(f"2. then: python registry/history_page.py  -> regenerates {page} (rewritten whole; outputs not "
               f"checked in a dry run)")
-        return 0
+        return rc
 
     def act(who, via):
+        I = _importers()
+        imp = I.Importer(root).scan()
+        imp.write(dry_run=True)
+        if field_report(I, imp, a.allow_removals):
+            raise CM.CliError("refused: the import would remove fields from current records (see above); nothing "
+                              "written. Pass --allow-removals to import anyway.")
         rc, text = CM.call_main(CM.registry().main, ["--root", str(root), "import"], capture=True)
         appended = next((ln for ln in text.splitlines() if ln.startswith("appended")), "")
         if rc:
