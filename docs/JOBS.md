@@ -375,6 +375,7 @@ C:\cj\STOP                 pause request (`sync.py stop`); `start` renames it to
   - It copies each run into `<dataset>\.pull_tmp\<run>` first, then renames it into `runs\<run>`.
   - An existing run folder is never overwritten (it is reported as kept).
   - It leaves `runs\<run>\weights\epoch*.pt` on the share: the `save_period` checkpoints are ~209 MB each, about 2.4 of a run's 2.7 GB. `best.pt` and `last.pt` always come (`last.pt` is all a failed or cancelled run has). `--all-weights` copies everything, as before.
+  - One pull at a time: a pull holds `<CryoAI-laptop>\jobs\pull.lock` from the ledger scan through the copies, the importer and set-status; a second pull started meanwhile is refused ("another pull holds ...") and pulls nothing.
   - Pulled jobs are logged in `<CryoAI-laptop>\jobs\pulled.jsonl`, keyed by the DONE.json hash, so a second pull adds nothing. Each line records `all_weights` and `not_pulled` (`files`, `bytes`, `paths` like `<run>/weights/epoch50.pt`). An epoch checkpoint needed later is copied by hand from `d\<job>\runs\<run>\weights\`; pulling again with `--all-weights` doesn't fetch it (the job is in the ledger and the run folder already exists).
   - The registry importer reads `run.json` and never the weights, so the registry records are the same either way.
   - It writes the registry only through `registry.py import` and `registry.py set-status <job> done|blocked --reason ... --who pujan`.

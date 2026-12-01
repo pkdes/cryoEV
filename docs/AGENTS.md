@@ -57,12 +57,19 @@ the portal; that is why the Admin page labels this door "unverified". The portal
    registry is append-only; the importers are the safety net (`cryoev register`).
 2. **Dry run first, read the plan, then `--do`.** A dry run prints exactly what would be written; for a wrapped
    script without its own dry run it prints the command and says the outputs are not checked.
-3. **Nothing under Box**, read or write, with one exception. `cryoev import-raw` has the *portal* read a raw session
-   folder from Box (`rclone lsjson` / `copy` / `check` / `hashsum` only, never a write to Box). It reads only folders
-   under the roots in `~/.cryoev/box_import.json`, only for the people listed there (PKD's OK, 2026-11-30;
-   `portal/predict_parts/box_import.py`). Pull destinations are refused under Box / `Cryo-image-processing`
-   (`data_utils/path_guard.py`) and inside the data folders or the repo (compared by real path); pull sources under
-   them are refused too.
+3. **Nothing under Box**, read or write, with two exceptions, both read only on Box:
+   - `cryoev import-raw` has the *portal* read a raw session folder from Box (`rclone lsjson` / `copy` / `check` /
+     `hashsum` only, never a write to Box). It reads only folders under the roots in `~/.cryoev/box_import.json`,
+     only for the people listed there (PKD's OK, 2026-11-30; `portal/predict_parts/box_import.py`).
+   - `cryoev fetch` brings files deleted locally (after a Box SHA-1 check) back from Box, file by file, from a
+     deletion log listed in `~/.cryoev/fetch.json` (PKD's OK, 2026-12-01; `data_utils/box_fetch.py`). Box: `rclone
+     lsjson` / `copyto` from Box only. Locally it is the **only** write allowed under `Cryo-image-processing` and the
+     other logged roots, and only through `path_guard.fetch_restore_problem`: exactly a `local_path` of that log,
+     under the root the config gives it, only when nothing is there (never overwrites), never under Box.
+
+   Everything else keeps the old guards: pull and import destinations are refused under Box /
+   `Cryo-image-processing` (`data_utils/path_guard.py` `protected_problem`) and inside the data folders or the repo
+   (compared by real path); pull sources under them are refused too.
 4. **Blind audits stay blind.** Never open a `_work_*` folder under `<CryoAI-laptop>/review` (a compare package's
    answer key, `decoys.json`) and never read individual review decisions while a package is not applied. `cryoev
    review progress` gives counts only and refuses the rest.
@@ -81,7 +88,7 @@ set-production`, `cryoev roboflow ...`: exit 3, with a pointer here). The user r
 | Setting a model to production / promoting | the lab's default model | the user: `python registry/registry.py set-status <model> production --who pujan`; the registry refuses it with `CRYOEV_VIA` set |
 | `git push` | deploys code to gpu-desktop; public repo | the user, after the pre-push scan (`.githooks/pre-push`) |
 | Sending work to gpu-desktop (`jobs/sync.py push`, `push-predict`, `local`) | uses the shared GPU | the user's OK each time; the agent prepares the bundle and stops |
-| Anything under Box, except `import-raw`'s read (rule 3) | not ours to change | nobody |
+| Anything under Box, except `import-raw`'s and `fetch`'s reads (rule 3) | not ours to change | nobody |
 
 ## The CLI: `python -m cryoev`
 
@@ -98,6 +105,7 @@ set-production`, `cryoev roboflow ...`: exit 3, with a pointer here). The user r
 | `feedback reply <n> "<text>" [--do]` | write | a reply its author sees; backup first |
 | `pull labels\|predictions\|results\|dataset <id> --out DIR [--with-images] [--do]` | write (outside the data) | copies what the record points to into `DIR/<id>/` + `MANIFEST.sha256` + `pull.json`; never overwrites |
 | `register [--do] [--allow-removals]` | write | `registry.py import`, then `registry/history_page.py` **regenerates** `<registry>/history.html`. The import may **restate production** (the user's recorded decision for the production model, when its current line lost it); the dry run says so. The dry run lists fields the new lines would remove / change; a removal (other than a `*_gap` clearing) refuses `--do` unless `--allow-removals` |
+| `fetch --log <deletion log csv> [--prefix <path or session> ...] [--dest-root DIR] [--all] [--do]` | write (restores) | files deleted locally after a Box SHA-1 check, back from Box (`data_utils/box_fetch.py`). Dry run: reads the log, the local files and Box's listings (stored SHA-1), lists fetch / skip (already here, same sha1) / refused with why. `--do`: `rclone copyto <box_copy>` to a temp name next to the target (renamed Box copies land under the local name), SHA-1 checked against **both** the log and Box, renamed into place; nothing is overwritten. Refused: an existing different file, log != Box, two logs disagreeing (the `original` log wins when it is the only one), and Box holding a different same-named copy in another log's folder (the `20260812\grid1-80012.tif` case). `--dest-root` restores elsewhere (outside the protected roots, data folders and repo) |
 | `predict new <predict_set create args> [--do]` | write | `jobs/predict_set.py create` (dry run = its `--dry-run`: every check, nothing written). Only exact create options (no abbreviations); `--dry-run` is the CLI's own; values under Box refused |
 
 Common flags: `--do` (really do it), `--who <id>` (else `CRYOEV_FOR`; required with `--do`), `--json` (reads).
@@ -147,6 +155,15 @@ Each recipe says what is recorded and where it shows. Details live in the linked
 - Look things up (read only): `python -m cryoev status`, `find`, `show <id>`, `lineage <id>`.
 - Model scores: the registry's `run` / `model` / `inference_check` records (`show`); small score gaps are noise
   (CLAUDE.md, "Agents").
+
+### Bring deleted data back from Box
+```
+python -m cryoev fetch --log "<deletion log csv>" --prefix 20260812                  # dry run: fetch / skip / refused
+python -m cryoev fetch --log "<deletion log csv>" --prefix 20260812 --do
+```
+The logs of 2026-11-29 (raw, processed, CryoAI, work, ONI, flowanalysis) and their roots are in `~/.cryoev/fetch.json`
+(docs/TOOLS.md, "Fetch from Box"). A refused file is never "fixed" by hand: report it (two Box versions means one of
+them is not the real file). Recorded: two action-log lines (counts, the files not fetched). Shows: Admin Recent actions.
 
 ### Pull data down
 ```

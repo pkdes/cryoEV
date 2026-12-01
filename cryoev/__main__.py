@@ -17,9 +17,12 @@ Write (a DRY RUN that writes nothing unless --do; each --do is logged to <CryoAI
   python -m cryoev schema register <file> [--do]          a label schema (labels/schemas.py; round 14)
   python -m cryoev import-raw --from "box:<folder>" --session YYYYMMDD [--samples "1=..."] [--do]
                                                            raw from Box into a conversion (portal-side pull, read only)
+  python -m cryoev fetch --log <deletion log csv> [--prefix <path or session>] [--dest-root DIR] [--do]
+                                                           files deleted locally after a Box check, back from Box
+                                                           (file by file, SHA-1 vs the log and Box, never overwrites)
 
 Who: --who, else $CRYOEV_FOR; the agent: $CRYOEV_VIA (Claude Code sets both). Never automated (refused, exit 3):
-Roboflow uploads / relabels, production / promotion, git push, desktop training sends, anything else under Box (import-raw only reads, from allowlisted folders).
+Roboflow uploads / relabels, production / promotion, git push, desktop training sends, anything else under Box (import-raw and fetch only read, fetch writes only logged deleted files back).
 Exit codes: 0 ok; 1 not found (unknown id / package, no match) or done but its result line could not be logged;
 2 refused or failed (bad arguments, a guard, an error); 3 refused by rule (never automated, blind audit).
 """
@@ -35,7 +38,7 @@ if __package__ in (None, ""):                       # `python cryoev/__main__.py
     __package__ = "cryoev"
 
 from cryoev import common as CM  # noqa: E402
-from cryoev.commands import feedback, importraw, predict, pull, read, register, review, schema, status  # noqa: E402
+from cryoev.commands import fetch, feedback, importraw, predict, pull, read, register, review, schema, status  # noqa: E402
 
 _ROBOFLOW = ("Roboflow uploads, relabels and deletions are never automated: the user runs annotation/roboflow_*.py "
              "himself, each time, after annotation/roboflow_snapshot.py.")
@@ -73,7 +76,7 @@ def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m cryoev", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
-    for m in (status, read, pull, review, feedback, register, predict, schema, importraw):
+    for m in (status, read, pull, review, feedback, register, predict, schema, importraw, fetch):
         m.add(sub)
     return ap
 
