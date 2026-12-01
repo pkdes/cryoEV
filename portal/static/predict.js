@@ -530,7 +530,7 @@
       sync();
       sayB('');
       infoB('Starting…');
-      post('/predict/api/upload', {kind: 'raw', fields: fields,
+      post('/predict/api/upload', {kind: 'raw', box: true, fields: fields,
                                    files: files.map(function (f) { return {name: f.name, size: f.size}; })})
         .then(answer)
         .then(function (st) {

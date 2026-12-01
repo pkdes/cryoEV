@@ -184,6 +184,44 @@ class Panel(TPC.Base):
         self.assertFalse(second.exists())
 
 
+    def test_at_most_two_pulls_per_person(self):
+        decl = [{"name": "grid1-pos1.mrc", "size": 4096}, {"name": "grid1-pos1.mrc.mdoc", "size": len(TPC.MDOC)}]
+        body = {"kind": "raw", "fields": {"session": "20261125", "recipe": "default"}, "files": decl}
+
+        def start(who="advanced", **extra):
+            return self.jpost("/predict/api/upload", {**body, **extra}, who)
+
+        def mark(uid, state="pulling"):
+            d = P.upload_dir(self.w.cfg, uid)
+            meta = json.loads((d / BOX.META).read_text(encoding="utf-8"))
+            meta["box"] = {"remote": self.remote, "state": state, "n_files": 2, "bytes": 5000}
+            (d / BOX.META).write_text(json.dumps(meta), encoding="utf-8")
+        pulls = []
+        for _ in range(BOX.MAX_PULLING):
+            r = start(box=True)
+            self.assertEqual(r.status_code, 200, r.text)
+            pulls.append(r.json()["upload"])
+            mark(pulls[-1])
+        # a third Box import is refused before anything is held
+        r = start(box=True)
+        self.assertEqual(r.status_code, 429, r.text)
+        self.assertIn("at most 2 at a time", r.json()["error"])
+        self.assertEqual(r.headers.get("retry-after"), "60")
+        # a session made anyway (no box flag: an older page, the CLI) cannot start a third pull
+        r = start()
+        self.assertEqual(r.status_code, 200, r.text)
+        third = r.json()["upload"]
+        r = self.jpost(f"/predict/api/upload/{third}/box", {"remote": self.remote}, "advanced")
+        self.assertEqual(r.status_code, 429, r.text)
+        self.assertIn("2 pulls from Box running", r.json()["error"])
+        self.assertNotIn("box", json.loads((P.upload_dir(self.w.cfg, third) / BOX.META).read_text(encoding="utf-8")))
+        # another person is not counted against this one
+        self.assertEqual(start("adv2", box=True).status_code, 200)
+        # control: once one pull has finished, a new Box import starts
+        mark(pulls[0], "done")
+        self.assertEqual(start(box=True).status_code, 200)
+
+
 class Arrived(unittest.TestCase):
     def test_arrived_only_while_pulling(self):
         d = Path(tempfile.mkdtemp(prefix="cj_boxarr_"))

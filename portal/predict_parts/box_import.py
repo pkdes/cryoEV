@@ -167,10 +167,21 @@ def box_state(d: Path, meta: dict) -> dict | None:
     return out
 
 
-def start_pull(cfg_bi: dict, d: Path, meta: dict, remote: str, finish) -> dict:
+MAX_PULLING = 2                 # one person's sessions pulling from Box at once (each is its own rclone)
+
+
+def too_many_pulls(n_pulling: int) -> None:
+    """Refusal (429) when a person already has MAX_PULLING sessions pulling from Box."""
+    if n_pulling >= MAX_PULLING:
+        raise Refusal(f"You already have {n_pulling} pulls from Box running (at most {MAX_PULLING} at a time). "
+                      f"Wait for one to finish, then try again.", 429)
+
+
+def start_pull(cfg_bi: dict, d: Path, meta: dict, remote: str, finish, others_pulling=None) -> dict:
     """Start (or report) the pull of this raw upload's declared files from `remote`. The declared list must be the
     folder's own (names and sizes as listed now). finish(d, meta, name) marks one complete file (the same content
-    check a browser piece gets: an odd raw file is left out, not the whole upload). -> box_state."""
+    check a browser piece gets: an odd raw file is left out, not the whole upload). others_pulling(): how many OTHER
+    sessions of this person are pulling now, asked under the pull lock (MAX_PULLING). -> box_state."""
     if meta.get("kind") != "raw":
         raise Refusal("Only a raw upload can be pulled from Box.", 400)
     uid = meta["id"]
@@ -178,6 +189,8 @@ def start_pull(cfg_bi: dict, d: Path, meta: dict, remote: str, finish) -> dict:
         cur = box_state(d, meta)
         if cur and cur["state"] in ("pulling", "done"):
             return cur
+        if others_pulling is not None:
+            too_many_pulls(others_pulling())
         listed = list_remote(cfg_bi, remote, include=[f for f in meta["declared"]])
         have = {f["name"]: f["size"] for f in listed["files"]}
         if have != meta["declared"]:
