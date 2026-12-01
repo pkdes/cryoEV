@@ -168,6 +168,9 @@ The full contract is the module docstring in `modules/predict.py`. In short:
     an optional `sample_key.csv`; a session id (`YYYYMMDD` or `YYYYMMDD-n`) and a recipe.
   - *Pick a raw session* (admin): a session folder under the scan roots with no 3d tiles yet; tick montages. The
     folder is only read.
+  - *Import from Box* (on the upload page; only for the people in the private `box_import.json`, the server decides):
+    a Box folder -> List (one level; sub-folders open with a click) -> tick grids -> the portal pulls them with rclone
+    (read only, checked against Box) -> the conversion. The same API as `cryoev import-raw` (`predict_parts/box_import.py`).
   - Recipe: `default` (convert_raw's default, 20261012, with a warning on the page) or one of the repo's session
     recipes that `jobs/convert_raw.py`'s static check accepts. GPU only when ticked and free; the CPU otherwise.
   - The portal runs `python -m jobs.convert_raw` detached, one conversion at a time (the others wait, queued), into

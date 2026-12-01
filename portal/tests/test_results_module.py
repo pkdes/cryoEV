@@ -55,6 +55,7 @@ PKG = "ps_20261105_ccc333"                       # not computed; has an (unedite
 RUNNING = "ps_20261105_ddd444"                   # predictions still running
 OTHERS = "ps_20261105_eee555"                    # someone else's set, with results
 MISSING = "ps_20261105_000000"
+GROUPED = "ps_20261105_9a0001"                   # reviewed + sample_groups: S1 has a group note / reject (TODO #75)
 
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tests"))
@@ -154,6 +155,11 @@ class Base(unittest.TestCase):
         compute_and_write(make_set(cls.root, OTHERS, owner="other"))
         compute_and_write(make_set(cls.root, RANGE, nm_0002="1.4734"))
         compute_and_write(make_set(cls.root, OVER, nm_0002="1.4890"))
+        grouped = golden_reviewed(GROUPED)
+        grouped["sample_groups"] = {"S1": {"note": {"text": "thin ice " + XSS, "who": OWNER, "t": "x"},
+                                           "reject": {"reason": "bad grid", "note": "cracked", "who": OWNER},
+                                           "montages": {"grid1_2": {"note": {"text": "drift"}}}}}
+        compute_and_write(make_set(cls.root, GROUPED), grouped)
         for ps in (TODO1, TODO2, TODO3, PKG):
             make_set(cls.root, ps)
         make_set(cls.root, RUNNING, state="running")
@@ -275,6 +281,31 @@ class Golden(Base):
         self.assertEqual(s1["reviewer_geometry_disagree"][1], "disagreement")        # 1: singular
         self.assertIn("EV = class 0 (EV)", page)
         self.assertIn("1 of 3 images reviewed, 0 more edited", page)          # provenance
+
+    def test_group_note_under_the_sample_name(self):
+        """TODO #75: results.json samples[label].group as a second line under the sample name, escaped; a sample
+        without a group gets no line (S2, the control)."""
+        res = json.loads((self.root / GROUPED / "results" / "results.json").read_text(encoding="utf-8"))
+        self.assertIn("group", res["samples"]["S1"])
+        page = self.page(GROUPED)
+        s1 = re.search(r'<tr data-sample="S1"><th scope="row"[^>]*>(.*?)</th>', page, re.S).group(1)
+        line = re.search(r'<small class="cj-results-sub cj-results-group"[^>]*>(.*?)</small>', s1, re.S).group(1)
+        self.assertEqual(line, R.esc("Rejected: bad grid (cracked) · Note: thin ice " + XSS + " · grid1_2: Note: drift"))
+        self.assertTrue(s1.startswith("S1<small"))
+        self.assertNotIn(XSS, page)
+        s2 = re.search(r'<tr data-sample="S2"><th scope="row"[^>]*>(.*?)</th>', page, re.S).group(1)
+        self.assertEqual(s2, "S2")
+        self.assertEqual(cells(page, "S1")["n_images"][0], cells(self.page(REVIEWED), "S1")["n_images"][0])
+
+    def test_group_line_unit(self):
+        self.assertEqual(R.group_line({}), "")
+        self.assertEqual(R.group_line({"group": "junk"}), "")
+        self.assertEqual(R.group_line({"group": {"note": {"text": "  "}}}), "")
+        long = R.group_line({"group": {"note": {"text": "a" * 1000}}})
+        self.assertIn('title="Note: ' + "a" * 994, long)                 # the full text as the title
+        self.assertLess(len(re.search(r">(.*?)</small>", long).group(1)), R.GROUP_TEXT_MAX + 1)
+        many = R.group_line({"group": {"montages": {f"m{i}": {"note": {"text": "x"}} for i in range(5)}}})
+        self.assertIn("m0: Note: x · m1: Note: x · m2: Note: x · +2 more montage notes", many)
 
     def test_edited_not_reviewed(self):
         page = self.page(EDITED)

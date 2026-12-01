@@ -135,6 +135,18 @@ a.cj-predict-src:hover,a.cj-predict-src:focus-visible{border-color:var(--acc);ou
   .cj-us-table,.cj-us-table tbody,.cj-us-table tr,.cj-us-table td{display:block;width:100%}
   .cj-us-table tr{padding:6px 0;border-bottom:1px solid var(--line)}
   .cj-us-table td{border:0;padding:2px 0}}
+/* Import from Box (TODO #102): every Box name is text (predict.js sets textContent) */
+#cj-predict-box[hidden],#cj-predict-box [hidden]{display:none}
+.cj-predict-box-roots,.cj-predict-box-dirs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 8px}
+.cj-predict-box-roots .cj-predict-btn,.cj-predict-box-dirs .cj-predict-btn{min-height:34px;padding:4px 10px;
+  font-weight:500;overflow-wrap:anywhere;text-align:left}
+.cj-predict-box-bar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 8px}
+.cj-predict-box-path{margin:0 0 6px;overflow-wrap:anywhere}
+.cj-predict-box-group{padding:6px 0;border-top:1px solid var(--line)}
+.cj-predict-box-group:first-of-type{border-top:0}
+.cj-predict-box-pick{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;cursor:pointer}
+.cj-predict-box-group details{margin:2px 0 0 26px;font-size:.85rem}
+.cj-predict-box-files{margin:4px 0 0;padding-left:1.2em;overflow-wrap:anywhere}
 </style>
 {{body}}
 <script src="/predict/predict.js" defer></script>

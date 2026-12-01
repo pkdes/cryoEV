@@ -501,6 +501,12 @@ def open_uploads(cfg) -> list:
     return out
 
 
+def pulling_uploads(cfg, user, but=None) -> list:
+    """This person's upload sessions (any agent or the browser) that rclone is pulling into now, except `but`."""
+    return [p.name for p, m in open_uploads(cfg) if m.get("owner") == user.get("id") and p.name != but
+            and (BOX.box_state(p, m) or {}).get("state") == "pulling"]
+
+
 def upload_start(cfg, user, body, via=None) -> dict:
     """Open (or resume) an upload session. Every check that can be made before a byte is sent is made here.
     via: the agent acting for `user` (from the request; None for a browser): stored as upload.json owner_via."""
@@ -512,6 +518,8 @@ def upload_start(cfg, user, body, via=None) -> dict:
     if kind == "raw" and user.get("role") not in RAW_ROLES:
         raise Refusal("Converting raw images is for advanced users and the admin.", 403)
     sweep_scratch(cfg)
+    if kind == "raw" and body.get("box") is True:                # the page's Box import: refused before any hold
+        BOX.too_many_pulls(len(pulling_uploads(cfg, user)))
     fields = clean_fields(body.get("fields"))
     if kind == "tiles" and fields.get("confirm") != "yes":       # the plain form's first refusal, before the list
         raise Refusal("Tick “I confirm the pixel size”: nothing was started.")
@@ -538,7 +546,9 @@ def upload_start(cfg, user, body, via=None) -> dict:
         # Another agent's, or the browser's, is never touched (round 11 #65: the key was (person, kind) before)
         mine = [(p, m) for p, m in open_uploads(cfg) if m.get("owner") == user.get("id")]
         for p, m in mine:
-            if m.get("kind") == kind and (m.get("owner_via") or None) == via and not create_running(p.name):
+            pulling = (BOX.box_state(p, m) or {}).get("state") == "pulling"   # rclone is writing into it
+            if (m.get("kind") == kind and (m.get("owner_via") or None) == via and not create_running(p.name)
+                    and not pulling):
                 drop_upload(p, p.name)
         if via:
             busy = [p for p, m in mine if m.get("owner_via") and p.is_dir()]
