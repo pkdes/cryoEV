@@ -538,7 +538,9 @@ def upload_start(cfg, user, body, via=None) -> dict:
         # Another agent's, or the browser's, is never touched (round 11 #65: the key was (person, kind) before)
         mine = [(p, m) for p, m in open_uploads(cfg) if m.get("owner") == user.get("id")]
         for p, m in mine:
-            if m.get("kind") == kind and (m.get("owner_via") or None) == via and not create_running(p.name):
+            pulling = (BOX.box_state(p, m) or {}).get("state") == "pulling"   # rclone is writing into it
+            if (m.get("kind") == kind and (m.get("owner_via") or None) == via and not create_running(p.name)
+                    and not pulling):
                 drop_upload(p, p.name)
         if via:
             busy = [p for p, m in mine if m.get("owner_via") and p.is_dir()]

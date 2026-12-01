@@ -7,6 +7,14 @@ How to add an entry: put it at the top as `## YYYY-MM-DD HH:MM · Short title`, 
 **Components:** line (portal / review page / registry / CLI). When the review page changes, also bump `PAGE_VERSION`
 near the top of annotation/review_tool/index.html.
 
+## 2026-12-01 12:00 · Import raw images from Box in the portal; group notes on Results
+
+- **Import from Box (Convert raw images):** people the admin has listed for Box import now see an "Import from Box" panel on Predict → Convert raw images. Enter or pick a Box folder, press List, open sub-folders (for example a grid folder) with a click, tick the grids, then "Pull from Box and convert". The portal copies the files from Box itself (nothing passes through your computer), checks them against Box, then starts the conversion.
+- **Progress and refusals:** the pull shows a progress bar; a folder outside the allowed Box folders, or a person not listed, gets a plain error. Reloading the page during a pull offers to carry on.
+- **Other people:** nothing changes; the panel is not shown and the server refuses its requests.
+- **Results:** a sample's group note or group reject reason from the review now shows as a second line under the sample name in the sample table.
+- **Components:** portal (predict, results)
+
 ## 2026-11-30 14:30 · Both backups on the admin Health page
 
 - **Two backup rows:** Admin → Health now shows "Text state → git (nightly 21:00)" (as before) and a new "Data folder + private state → cloud (nightly 02:00)": the last good run (time, age, files, size, manifest name), whether the encrypted private part was included, and the nightly task's last result and next run.

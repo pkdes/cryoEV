@@ -7,6 +7,8 @@
 //   upload session (POST /predict/api/upload), then one "create" request. A dropped connection is retried, and pressing
 //   the button again resumes where it stopped (the session id is kept in sessionStorage). Without JavaScript the form
 //   posts as a plain multi-file form (small sets only; the server says so).
+// - Import from Box ([data-cj-box], raw form; only for people the server's Box config lists): list a folder, tick
+//   grids, the portal pulls them (progress), then the conversion starts. Box names are set as text only.
 // - Progress page (#cj-predict-prep): a set is made in the background; poll its JSON and open the analysis when done.
 // - Time line (#cj-predict-est, data-a data-b data-ahead): "about N min once it starts" for the tile count shown.
 (function () {
@@ -292,6 +294,296 @@
         });
     });
   });
+  // ---------------------------------------------------------------- Import from Box (TODO #102)
+  // [data-cj-box] on the raw form, rendered only for the people the server's Box config lists (the API checks the
+  // person and the folder again on every call). A Box folder -> List (POST /predict/api/box/list: its raw files and
+  // its sub-folders, one level; a sub-folder opens with a click) -> tick grids -> a raw upload session declaring those
+  // files (POST /predict/api/upload, the form's fields) -> the portal pulls them itself (POST .../box; GET the session
+  // every few seconds for progress) -> "create" (the conversion). Box names reach the page only as text
+  // (textContent), never as HTML. The session id is kept in sessionStorage, so a reload can carry on.
+  var boxEl = document.querySelector('[data-cj-box]');
+  var boxForm = boxEl ? boxEl.closest('form') : null;
+  if (boxEl && boxForm) (function () {
+    var pathIn = boxEl.querySelector('[data-cj-box-path]'), listBtn = boxEl.querySelector('[data-cj-box-list]');
+    var upBtn = boxEl.querySelector('[data-cj-box-up]'), out = boxEl.querySelector('[data-cj-box-out]');
+    var msg = boxEl.querySelector('[data-cj-box-msg]'), info = boxEl.querySelector('[data-cj-box-info]');
+    var bar = boxEl.querySelector('[data-cj-box-bar]'), go = boxEl.querySelector('[data-cj-box-go]');
+    var goIdle = go.textContent, STORE = 'cj-predict-box', listed = null, groups = [], working = false, resume = null;
+    var roots = Array.prototype.map.call(boxEl.querySelectorAll('[data-cj-box-root]'), function (b) {
+      return b.getAttribute('data-cj-box-root');
+    });
+    boxEl.hidden = false;
+
+    function norm(p) { return String(p || '').replace(/\\/g, '/').replace(/\/+/g, '/').trim().replace(/\/+$/, ''); }
+    function el(tag, cls, text) {
+      var e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text !== undefined && text !== null) e.textContent = text;
+      return e;
+    }
+    function size(n) { return n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : mb(n); }
+    function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
+    function sayB(t) { msg.textContent = t || ''; msg.hidden = !t; }
+    function infoB(t) { info.textContent = t || ''; }
+    function isRoot(p) { p = norm(p); return roots.some(function (r) { return norm(r) === p; }); }
+    function parentOf(p) {
+      p = norm(p);
+      var i = p.lastIndexOf('/');
+      return i > p.indexOf(':') ? p.slice(0, i) : p;
+    }
+    function keep(v) { try { if (v) sessionStorage.setItem(STORE, JSON.stringify(v)); else sessionStorage.removeItem(STORE); } catch (x) { /* private mode */ } }
+    function kept() { try { return JSON.parse(sessionStorage.getItem(STORE) || 'null'); } catch (x) { return null; } }
+    function chosen() {
+      var fs = [];
+      groups.forEach(function (g) { if (g.cb.checked) fs = fs.concat(g.files); });
+      return fs;
+    }
+    function sync() {
+      listBtn.disabled = working;
+      upBtn.disabled = working || isRoot(pathIn.value) || parentOf(pathIn.value) === norm(pathIn.value);
+      pathIn.disabled = working;
+      groups.forEach(function (g) { g.cb.disabled = working; });
+      Array.prototype.forEach.call(out.querySelectorAll('button'), function (b) { b.disabled = working; });
+      Array.prototype.forEach.call(boxEl.querySelectorAll('[data-cj-box-root]'), function (b) { b.disabled = working; });
+      go.disabled = working || (!resume && !chosen().length);
+    }
+    function summary() {
+      var fs = chosen(), total = fs.reduce(function (a, f) { return a + f.size; }, 0);
+      if (listed) infoB(fs.length ? plural(fs.length, 'file') + ' chosen, ' + size(total) + '.' : 'Nothing chosen.');
+      sync();
+    }
+
+    // a file's grid: the autoloader slot in its name (grid1_..., Grid 2-...); a .csv is the sample key
+    function groupOf(name) {
+      if (/\.csv$/i.test(name)) return {key: '~key', label: 'Sample key (.csv)', order: 1e9 + 1};
+      var m = /grid[\s_-]*0*(\d+)/i.exec(name);
+      if (m) return {key: 'g' + parseInt(m[1], 10), label: 'Grid ' + parseInt(m[1], 10), order: parseInt(m[1], 10)};
+      return {key: '~other', label: 'Other montage files', order: 1e9};
+    }
+
+    function render(j) {
+      listed = j;
+      groups = [];
+      out.replaceChildren();
+      out.appendChild(el('p', 'cj-predict-box-path cj-mut', 'Folder: ' + j.remote));
+      var dirs = Array.isArray(j.dirs) ? j.dirs : [];
+      if (dirs.length) {
+        var dl = el('div', 'cj-predict-box-dirs');
+        dl.appendChild(el('span', 'cj-mut', 'Sub-folders (open one):'));
+        dirs.forEach(function (d) {
+          var b = el('button', 'cj-predict-btn', String(d) + '/');
+          b.type = 'button';
+          b.addEventListener('click', function () { pathIn.value = norm(j.remote) + '/' + d; list(); });
+          dl.appendChild(b);
+        });
+        out.appendChild(dl);
+      }
+      var by = {}, keys = [], atlas = 0;
+      (j.files || []).forEach(function (f) {
+        if (/atlas/i.test(f.name)) { atlas += 1; return; }      // whole-grid overviews are never converted
+        var g = groupOf(f.name);
+        if (!by[g.key]) { by[g.key] = {label: g.label, order: g.order, files: []}; keys.push(g.key); }
+        by[g.key].files.push({name: String(f.name), size: Number(f.size) || 0});
+      });
+      keys.sort(function (a, b) { return by[a].order - by[b].order; });
+      keys.forEach(function (k) {
+        var g = by[k], bytes = g.files.reduce(function (a, f) { return a + f.size; }, 0);
+        var row = el('div', 'cj-predict-box-group'), lab = el('label', 'cj-predict-box-pick');
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = true;
+        cb.addEventListener('change', summary);
+        lab.appendChild(cb);
+        lab.appendChild(el('b', null, g.label));
+        lab.appendChild(el('span', 'cj-mut', plural(g.files.length, 'file') + ', ' + size(bytes)));
+        row.appendChild(lab);
+        var det = el('details'), ul = el('ul', 'cj-predict-box-files');
+        det.appendChild(el('summary', 'cj-mut', 'Files'));
+        g.files.forEach(function (f) { ul.appendChild(el('li', null, f.name + ' (' + size(f.size) + ')')); });
+        det.appendChild(ul);
+        row.appendChild(det);
+        out.appendChild(row);
+        groups.push({cb: cb, files: g.files});
+      });
+      var left = (j.left || []).length + atlas;
+      if (left) out.appendChild(el('p', 'cj-mut', plural(left, 'file') + ' left out: atlas overviews and files that ' +
+                                                  'are not raw montages.'));
+      if (!keys.length) out.appendChild(el('p', null, dirs.length ? 'No raw files directly in this folder: open a ' +
+                                                     'sub-folder above.' : 'No raw files in this folder.'));
+      go.hidden = !keys.length;
+      summary();
+    }
+
+    function list() {
+      var p = norm(pathIn.value);
+      if (!p) { sayB('Enter a Box folder.'); return; }
+      resume = null;
+      go.textContent = goIdle;
+      listed = null;
+      groups = [];
+      out.replaceChildren();
+      go.hidden = true;
+      sayB('');
+      infoB('Listing the Box folder… (a big folder can take a minute)');
+      working = true;
+      sync();
+      post('/predict/api/box/list', {remote: p})
+        .then(answer)
+        .then(function (j) {
+          if (j._status !== 200) throw j;
+          pathIn.value = j.remote;
+          render(j);
+        })
+        .catch(function (j) {
+          infoB('');
+          sayB((j && j.error) || 'Could not list that folder. Check the connection and try again.');
+        })
+        .then(function () { working = false; sync(); });
+    }
+
+    function showPull(b, t0) {
+      var mins = Math.floor((Date.now() - t0) / 60000), all = Number(b.bytes) || 0, got = Number(b.arrived);
+      var text = 'Pulling ' + plural(Number(b.n_files) || 0, 'file') + ' (' + size(all) + ') from Box';
+      if (all > 0 && b.arrived !== null && b.arrived !== undefined && got >= 0) {
+        bar.max = all;
+        bar.value = Math.min(all, got);
+        bar.hidden = false;
+        text += ': ' + Math.min(100, Math.floor(100 * got / all)) + ' %';
+      }
+      infoB(text + (mins ? ' · ' + mins + ' min' : '') + '. You can leave this page open or come back to it.');
+    }
+
+    // follow the pull until it is done (-> uid) or failed (-> reject with {error})
+    function follow(uid, box) {
+      var t0 = Date.now(), misses = 0;
+      return new Promise(function (ok, bad) {
+        var step = function (b) {
+          if (!b) { bad({error: 'The pull from Box did not start. Press the button again.'}); return; }
+          if (b.state === 'done') { ok(uid); return; }
+          if (b.state !== 'pulling') {
+            bad({error: 'The pull from Box failed' + (b.error ? ': ' + b.error : '') + '. Press the button again to ' +
+                        'start over.', dropped: true});
+            return;
+          }
+          showPull(b, t0);
+          setTimeout(function () {
+            fetch('/predict/api/upload/' + encodeURIComponent(uid), {cache: 'no-store', credentials: 'same-origin'})
+              .then(answer, function () { return {_status: 0}; })
+              .then(function (s) {
+                if (s._status === 404) { bad({error: s.error || 'This upload is gone. Start again.', dropped: true}); return; }
+                if (s._status !== 200) {                         // a hiccup: keep the last state and ask again
+                  misses += 1;
+                  if (misses > 40) { bad({error: 'Lost touch with the portal. Reload the page to check the pull.'}); return; }
+                  step(b);
+                  return;
+                }
+                misses = 0;
+                step(s.box);
+              });
+          }, 3000);
+        };
+        step(box);
+      });
+    }
+
+    function convert(uid) {
+      bar.hidden = true;
+      infoB('All files are here and checked against Box; starting the conversion…');
+      return post('/predict/api/upload/' + encodeURIComponent(uid) + '/create', {}).then(answer).then(function (j) {
+        if (j._status !== 200 || !j.href) throw j;
+        keep(null);
+        infoB('Done: opening…');
+        location.assign(j.href);
+      });
+    }
+
+    function failed(j) {
+      if (j && j.dropped) keep(null);
+      bar.hidden = true;
+      infoB('');
+      sayB((j && j.error) || 'The import stopped. Press the button again.');
+      resume = null;
+      go.textContent = goIdle;
+      go.hidden = !listed;
+      working = false;
+      if (listed) summary(); else sync();
+    }
+
+    function pull() {
+      if (working) return;
+      if (resume) {                                             // a pull this tab started before a reload
+        var r = resume;
+        working = true;
+        sync();
+        sayB('');
+        follow(r.upload, r.box).then(convert).catch(failed);
+        return;
+      }
+      if (!listed) return;
+      var sess = boxForm.querySelector('input[name="session"]');
+      if (sess && !sess.reportValidity()) return;
+      var files = chosen();
+      if (!files.length) { sayB('Tick at least one grid.'); return; }
+      var fields = {}, remote = listed.remote;
+      new FormData(boxForm).forEach(function (v, k) { if (typeof v === 'string') fields[k] = v; });
+      working = true;
+      sync();
+      sayB('');
+      infoB('Starting…');
+      post('/predict/api/upload', {kind: 'raw', fields: fields,
+                                   files: files.map(function (f) { return {name: f.name, size: f.size}; })})
+        .then(answer)
+        .then(function (st) {
+          if (st._status !== 200) throw st;
+          keep({upload: st.upload, remote: remote});
+          return post('/predict/api/upload/' + encodeURIComponent(st.upload) + '/box', {remote: remote})
+            .then(answer)
+            .then(function (j) {
+              if (j._status !== 200) throw j;
+              return follow(st.upload, j.box);
+            });
+        })
+        .then(convert)
+        .catch(failed);
+    }
+
+    listBtn.addEventListener('click', list);
+    upBtn.addEventListener('click', function () { pathIn.value = parentOf(pathIn.value); list(); });
+    pathIn.addEventListener('keydown', function (e) {             // Enter lists the folder (never submits the form)
+      if (e.key === 'Enter') { e.preventDefault(); list(); }
+    });
+    pathIn.addEventListener('input', sync);
+    Array.prototype.forEach.call(boxEl.querySelectorAll('[data-cj-box-root]'), function (b) {
+      b.addEventListener('click', function () { pathIn.value = b.getAttribute('data-cj-box-root'); list(); });
+    });
+    go.addEventListener('click', pull);
+    sync();
+
+    // a pull this tab started earlier (the page was reloaded): offer to carry on
+    var was = kept();
+    if (was && typeof was.upload === 'string') {
+      fetch('/predict/api/upload/' + encodeURIComponent(was.upload), {cache: 'no-store', credentials: 'same-origin'})
+        .then(answer, function () { return {_status: 0}; })
+        .then(function (s) {
+          if (s._status === 404) { keep(null); return; }
+          var b = s.box;
+          if (s._status !== 200 || !b) return;
+          if (b.state === 'pulling' || b.state === 'done') {
+            resume = {upload: was.upload, box: b};
+            if (typeof was.remote === 'string') pathIn.value = was.remote;
+            infoB(b.state === 'done' ? 'The files you pulled from Box are here.' :
+                  'A pull from Box you started is still running.');
+            go.textContent = b.state === 'done' ? 'Convert the pulled files' : 'Follow the pull, then convert';
+            go.hidden = false;
+            sync();
+          } else {
+            keep(null);
+            sayB('Your last pull from Box failed' + (b.error ? ': ' + b.error : '') + '. List the folder and try again.');
+          }
+        });
+    }
+  })();
+
   // ---- Conversion settings (round 7 phase 2). Everything the server sends here is escaped HTML or JSON.
   // - Raw form: select[data-cj-recipe] + [data-cj-recipe-readout]: the real values of the chosen recipe
   //   (GET /predict/api/recipe/<name>, a child process on the server, cached); the option labels gain a short summary.

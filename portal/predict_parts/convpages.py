@@ -427,8 +427,40 @@ def not_set_up(cfg, user) -> str:
                    extra=tech(why) if user.get("role") == "admin" else "<p>Ask the admin.</p>")
 
 
-def page_raw_upload(cfg, user, error=None, form=None) -> str:
-    """form: the fields to show again after a refusal (the no-JavaScript post)."""
+def box_fieldset(box: dict | None) -> str:
+    """TODO #102: Import from Box on the raw form, for the people the server's Box config lists (box =
+    box_import.page_info(user); None = not rendered). Its inputs have no name, so the upload's fields never carry
+    them; predict.js drives it (hidden until the script shows it: nothing works here without JavaScript)."""
+    if not box:
+        return ""
+    roots = box.get("roots") or []
+    picks = "".join(f'<button type="button" class="cj-predict-btn cj-predict-box-root" '
+                    f'data-cj-box-root="{esc(r, quote=True)}">{esc(r)}</button>' for r in roots)
+    first = roots[0] + "/" if roots else ""
+    return (
+        '<fieldset class="cj-card cj-predict-fs" id="cj-predict-box" data-cj-box hidden>'
+        '<legend>Import from Box</legend>'
+        '<p class="cj-mut">The portal copies the raw files from Box itself (read only: nothing passes through your '
+        'computer), checks each against Box, then converts them as an upload. Fill in the session (and the samples) '
+        'above first. Open a folder, tick the grids, then pull.</p>'
+        + (f'<div class="cj-predict-box-roots"><span class="cj-mut">Folders this server may read:</span>{picks}</div>'
+           if picks else '') +
+        '<label class="cj-predict-field"><span>Box folder (for example box:…/Cryo EM/&lt;name&gt;/20261125)</span>'
+        f'<input type="text" data-cj-box-path maxlength="1000" autocomplete="off" spellcheck="false" '
+        f'value="{esc(first, quote=True)}"></label>'
+        '<p class="cj-predict-box-bar"><button type="button" class="cj-predict-btn" data-cj-box-list>List</button>'
+        '<button type="button" class="cj-predict-btn" data-cj-box-up>Up one folder</button></p>'
+        '<div class="cj-predict-msg cj-predict-t-warn" data-cj-box-msg role="alert" hidden></div>'
+        '<div data-cj-box-out></div>'
+        '<p class="cj-mut" data-cj-box-info role="status"></p>'
+        '<progress class="cj-predict-bar" data-cj-box-bar max="1" value="0" hidden></progress>'
+        '<p class="cj-predict-box-bar"><button type="button" class="cj-predict-btn cj-predict-primary" data-cj-box-go '
+        'hidden>Pull from Box and convert</button></p></fieldset>')
+
+
+def page_raw_upload(cfg, user, error=None, form=None, box=None) -> str:
+    """form: the fields to show again after a refusal (the no-JavaScript post). box: box_import.page_info(user) (the
+    Import from Box panel; None = not offered)."""
     repo, _ = processing_repo(cfg)
     form = form or {}
     head = '<div class="cj-predict"><p class="cj-mut"><a href="/predict/new/">← Back</a></p><h1>Convert raw images</h1>'
@@ -458,8 +490,9 @@ def page_raw_upload(cfg, user, error=None, form=None) -> str:
         f'pattern="[0-9]{{8}}(-[0-9]+)?" inputmode="numeric" placeholder="20261027" '
         f'value="{esc(str(form.get("session") or "")[:12], quote=True)}"></label>'
         f'{recipe_select(repo, form.get("recipe"))}{gpu_box(form.get("gpu") == "yes")}</fieldset>'
-        f'{US.samples_fieldset(form)}'
-        f'<fieldset class="cj-card cj-predict-fs"><legend>Raw files</legend>'
+        f'{US.samples_fieldset(form)}{box_fieldset(box)}'
+        f'<fieldset class="cj-card cj-predict-fs"><legend>{"Or upload from this computer" if box else "Raw files"}'
+        f'</legend>'
         f'<label class="cj-predict-field"><span>.mrc + .mrc.mdoc, or .idoc + .tif tiles (+ sample_key.csv)</span>'
         f'<input type="file" name="files" multiple required accept=".mrc,.mdoc,.idoc,.tif,.tiff,.csv"></label>'
         f'<p class="cj-mut" data-cj-upload-info role="status"></p></fieldset>'

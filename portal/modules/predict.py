@@ -13,7 +13,10 @@ Predict module (CryoEV portal, journey J1): a person runs the production model o
                                             (the upload API below); this POST is the no-JavaScript form, for small
                                             sets only (at most NOJS_MAX_BYTES in all; else refused, saying why)
     GET  /predict/new/raw/                admin, advanced: upload raw montages (.mrc + .mrc.mdoc, or .idoc + .tif
-                                            tiles; an optional sample key .csv), a session id and a recipe -> convert
+                                            tiles; an optional sample key .csv), a session id and a recipe -> convert.
+                                            For the people the Box config lists (box_import.page_info), also "Import
+                                            from Box": list a folder (open sub-folders one level at a time), tick
+                                            grids, and the portal pulls them (the API below) then converts
     GET  /predict/new/raw/sessions/       admin: raw session folders under the scan roots with no 3d tiles yet
     GET  /predict/new/raw/sessions/<key>/ admin: pick montages of one; POST: convert (the folder is only read)
     GET  /predict/convert/<id>/           one conversion: status (auto-refresh), warnings, then "Analyse these tiles"
@@ -53,6 +56,10 @@ Predict module (CryoEV portal, journey J1): a person runs the production model o
                                            sidecar, TIFF, sample key)
     POST /predict/api/upload/<id>/create  every file there -> the prediction set (tiles) or the conversion (raw)
     POST /predict/api/upload/<id>/cancel
+    POST /predict/api/box/list            {"remote", "include"?, "exclude"?} -> {remote, files, left, total, dirs}: one
+                                           level of a Box folder (box_import.py; listed people, configured roots)
+    POST /predict/api/upload/<id>/box     {"remote"}: the portal pulls this raw session's declared files from that
+                                           folder; the session's "box" {state, error, arrived, ...} is the progress
   A session lives in <root>/.portal/us_<12 hex>/ (upload.json + files/); only its owner reaches it. Names: tiles
   .png/.jpg/.jpeg, raw the raw set; never a name ending in .part. A size or content violation, or a full disk, removes
   it ("nothing was kept"); a bad request (unknown name, bad offset: 400; wrong offset: 409), a dropped connection or
@@ -425,7 +432,8 @@ def routes(ctx) -> list:
         user = ctx.user(request)
         if user.get("role") not in RAW_ROLES:
             return forbidden(request, "Converting raw images is for advanced users and the admin.")
-        return ctx.page(request, "Convert raw images", page_raw_upload(cfg, user), active="predict")
+        return ctx.page(request, "Convert raw images", page_raw_upload(cfg, user, box=BOX.page_info(user)),
+                        active="predict")
 
     async def raw_post(request: Request):
         """The raw form without JavaScript: refused (raw files go one per request, which needs the page's script).
@@ -444,7 +452,7 @@ def routes(ctx) -> list:
             form = {}
         return await run_in_threadpool(lambda: refused_page(request, "Convert raw images", page_raw_upload(
             cfg, user, "Raw files are sent one at a time, which needs JavaScript. Turn JavaScript on and try again "
-                       "(nothing was kept).", form), 400))
+                       "(nothing was kept).", form, box=BOX.page_info(user)), 400))
 
     def raw_sessions_page(request: Request):
         user = ctx.user(request)

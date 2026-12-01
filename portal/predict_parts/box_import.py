@@ -37,6 +37,7 @@ TOUCH_S = 30                    # the pull keeps upload.json fresh, so the scrat
 STALE_S = 180                   # "pulling" with upload.json older than this: the portal stopped mid-pull
 LIST_TIMEOUT_S = 300
 BOX_MAX_FILES = 2000
+BOX_MAX_DIRS = 500              # sub-folder names a listing returns (the page opens one at a time)
 REMOTE_BAD = re.compile(r"(^|[/\\])\.\.([/\\]|$)|[\x00-\x1f]")
 _PULLS: dict = {}               # upload id -> thread (one pull per upload)
 _PULL_LOCK = threading.Lock()
@@ -57,6 +58,20 @@ def config() -> dict:
 
 def _norm(path: str) -> str:
     return re.sub(r"/+", "/", str(path or "").replace("\\", "/").strip())
+
+
+def page_info(user: dict) -> dict | None:
+    """What the raw page needs to offer Import from Box to this person: {"roots": [rclone path, ...]} when the config
+    is readable and lists them, else None (the panel is not rendered). Display only: the API (check_remote) checks
+    the person and the folder again on every call."""
+    try:
+        c = config()
+    except Refusal:
+        return None
+    if user.get("id") not in (c.get("people") or []):
+        return None
+    roots = [_norm(r).rstrip("/") for r in c["roots"] if isinstance(r, str)]
+    return {"roots": [r for r in roots if r]}
 
 
 def check_remote(cfg_bi: dict, user: dict, remote) -> str:
@@ -91,18 +106,23 @@ def _matches(name: str, pats) -> bool:
 
 
 def list_remote(cfg_bi: dict, remote: str, include=(), exclude=()) -> dict:
-    """The raw files directly in `remote` (no sub-folders) -> {"files": [{name, size}], "left": [{name, why}]}.
-    include / exclude: shell patterns on the file name (case ignored); include empty = every file."""
-    r = _rclone(cfg_bi, ["lsjson", "--files-only", "--max-depth", "1", remote], timeout=LIST_TIMEOUT_S)
+    """The raw files directly in `remote` -> {"files": [{name, size}], "left": [{name, why}], "dirs": [name]}.
+    include / exclude: shell patterns on the file name (case ignored); include empty = every file. "dirs": the
+    sub-folder names (one level, never entered; at most BOX_MAX_DIRS), so the page can open a grid folder."""
+    r = _rclone(cfg_bi, ["lsjson", "--max-depth", "1", remote], timeout=LIST_TIMEOUT_S)
     if r.returncode != 0:
         raise Refusal("Could not list that Box folder.", 502, tech=_tail(r.stderr))
     try:
         items = json.loads(r.stdout or "[]")
     except ValueError:
         raise Refusal("Could not list that Box folder.", 502, tech="lsjson output unreadable")
-    files, left = [], []
+    files, left, dirs = [], [], []
     for it in sorted(items, key=lambda x: str(x.get("Name"))):
         name = str(it.get("Name") or "")
+        if it.get("IsDir"):
+            if name and not REMOTE_BAD.search(name) and "/" not in name and "\\" not in name:
+                dirs.append(name)
+            continue
         if include and not _matches(name, include):
             continue
         if exclude and _matches(name, exclude):
@@ -114,12 +134,23 @@ def list_remote(cfg_bi: dict, remote: str, include=(), exclude=()) -> dict:
         files.append({"name": name, "size": int(it.get("Size") or 0)})
     if len(files) > BOX_MAX_FILES:
         raise Refusal(f"{len(files)} files: at most {BOX_MAX_FILES} at a time. Narrow it with include.", 400)
-    return {"remote": remote, "files": files, "left": left, "total": sum(f["size"] for f in files)}
+    return {"remote": remote, "files": files, "left": left, "total": sum(f["size"] for f in files),
+            "dirs": dirs[:BOX_MAX_DIRS]}
 
 
 # ---------------------------------------------------------------- the pull
+def _arrived(d: Path) -> int | None:
+    """Bytes in the session's files/ folder now (rclone's partial copies included): the page's progress bar."""
+    try:
+        with os.scandir(d / FILES) as it:
+            return sum(e.stat().st_size for e in it if e.is_file())
+    except OSError:
+        return None
+
+
 def box_state(d: Path, meta: dict) -> dict | None:
-    """meta["box"] as the API shows it; a pull whose portal stopped reads as failed."""
+    """meta["box"] as the API shows it; a pull whose portal stopped reads as failed. While pulling, "arrived" = the
+    bytes copied so far (a hint for the progress bar; the copy is checked against Box at the end)."""
     b = meta.get("box")
     if not isinstance(b, dict):
         return None
@@ -131,6 +162,8 @@ def box_state(d: Path, meta: dict) -> dict | None:
             age = STALE_S + 1
         if age > STALE_S:
             out["state"], out["error"] = "failed", "the portal stopped during the pull; start again"
+    if out["state"] == "pulling":
+        out["arrived"] = _arrived(d)
     return out
 
 
