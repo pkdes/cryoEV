@@ -100,7 +100,7 @@ gets `403 "This token is read-only..."`.
 
 | Route | Client method | What it does |
 |---|---|---|
-| `POST /predict/api/upload` | `upload(files, ...)` | opens an upload session (tiles: 8-bit PNG/JPEG; raw: advanced) |
+| `POST /predict/api/upload` | `upload(files, ...)` | opens an upload session (tiles: 8-bit PNG/JPEG; raw: advanced). The answer's `gave_up` names an earlier open upload of the same agent (or browser) and kind that this one replaced. An agent's earlier finished Box pull not converted yet is not replaced: 409 naming it (TODO #117) |
 | `POST /predict/api/upload/{uid}/file?name=&offset=` | (inside `upload`) | one piece of one file |
 | `GET /predict/api/upload/{uid}` | `upload_state(uid)` | what has arrived |
 | `POST /predict/api/upload/{uid}/create` | `upload(..., create=True)` | starts the analysis (tiles) or the conversion (raw) |

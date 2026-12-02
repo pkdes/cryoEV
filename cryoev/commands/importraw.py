@@ -134,6 +134,8 @@ def run(a) -> int:
         def progress(box):
             print(f"  box pull: {box.get('state')}", file=sys.stderr)
         out = c.import_box(a.remote, f, inc, exc, create=not a.no_create, progress=progress)
+        for g in out.get("gave_up") or []:          # TODO #117: never silent
+            print(f"gave up your agent's earlier open upload {g} (not converted; replaced by this one)")
         box = out.get("box") or {}
         print(f"upload {out['upload']}: pull {box.get('state')}" + (f" ({box.get('error')})" if box.get("error")
                                                                       else ""))
@@ -141,7 +143,7 @@ def run(a) -> int:
             print(f"conversion {out['conversion']} started: {url.rstrip('/')}{out['href']}")
         rc = 0 if box.get("state") == "done" else 2
         return rc, {"upload": out["upload"], "conversion": out.get("conversion"), "box_state": box.get("state"),
-                    "files": box.get("n_files"), "bytes": box.get("bytes")}
+                    "files": box.get("n_files"), "bytes": box.get("bytes"), "gave_up": out.get("gave_up") or []}
 
     return CM.run_write(a, "import-raw", a.remote, {"session": a.session, "include": inc, "exclude": exc,
                                                     "samples": samples(a.samples), "recipe": a.recipe,

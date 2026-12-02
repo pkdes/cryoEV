@@ -252,7 +252,9 @@ class Client:
                    timeout: float = 4 * 3600.0, every: float = 10.0, progress=None):
         """A raw upload whose files the portal pulls from Box itself (no bytes through this computer), then (create)
         the conversion, as a raw upload's. fields: the raw form's (session, recipe, gpu, sample_<grid>).
-        -> {"upload", "box": the pull's state, "conversion": id or None, "href"}. Raises ApiError, TimeoutError."""
+        -> {"upload", "box": the pull's state, "conversion": id or None, "href", "gave_up": [the earlier open
+        upload ids of this agent that the new one replaced]}. Raises ApiError, TimeoutError (an earlier finished
+        pull of this agent not converted yet: ApiError 409, nothing replaced)."""
         listed = self.box_list(remote, include, exclude)
         if not listed["files"]:
             raise ApiError(400, "no raw files match in that Box folder")
@@ -268,7 +270,8 @@ class Client:
             box = self.upload_state(uid).get("box") or {}
             if progress:
                 progress(box)
-        out = {"upload": uid, "box": box, "conversion": None, "href": None}
+        out = {"upload": uid, "box": box, "conversion": None, "href": None,
+               "gave_up": list(st.get("gave_up") or [])}
         if (box or {}).get("state") != "done" or not create:
             return out
         href = self.post_json(f"/predict/api/upload/{_seg(uid)}/create", {}).get("href") or ""

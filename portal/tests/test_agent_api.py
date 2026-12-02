@@ -1211,6 +1211,33 @@ class Writes(TPM.Base):
         st, _, other = self.start_upload(self.wt["other"])
         self.assertEqual(st, 200, other)
 
+    def test_a_finished_box_pull_is_never_given_up_silently(self):
+        """TODO #117: an agent's `import-raw --no-create` pull (done, not converted) is not dropped by its next upload:
+        409 naming it; an earlier upload that is given up is named in the answer ("gave_up")."""
+        self.addCleanup(self.drop_all_uploads)
+        st, _, a1 = self.start_upload(self.wt["basic"])
+        self.assertEqual(st, 200, a1)
+        meta_p = self.staged(a1) / "upload.json"
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        meta["box"] = {"remote": "box:Lab/Cryo EM/20260416", "state": "done", "n_files": 2, "bytes": 10}
+        meta_p.write_text(json.dumps(meta), encoding="utf-8")
+        st, _, body = self.start_upload(self.wt["basic"])
+        self.assertEqual(st, 409, body)
+        err = json.loads(body)["error"]
+        self.assertIn(a1, err)
+        self.assertIn("box:Lab/Cryo EM/20260416", err)
+        self.assertTrue(self.staged(a1).is_dir())                                # kept, files and all
+        # control: the same upload without a finished pull is given up as before, and the answer names it
+        del meta["box"]
+        meta_p.write_text(json.dumps(meta), encoding="utf-8")
+        files = [{"name": "t1.png", "size": (TPM.GOLDEN / "images" / "0001.png").stat().st_size}]
+        fields = {"sample_label": "S", "nm_per_px": "1.4724", "confirm": "yes", "model": TPM.MODEL}
+        st, _, body = self.bjson("/predict/api/upload", self.wt["basic"],
+                                 {"kind": "tiles", "files": files, "fields": fields})
+        self.assertEqual(st, 200, body)
+        self.assertEqual(json.loads(body)["gave_up"], [a1])
+        self.assertFalse(self.staged(a1).exists())
+
     def test_the_active_set_cap_applies_to_an_admins_agent(self):
         sets = [self.fake_set("tester", "queued") for _ in range(P_MAX_ACTIVE())]
         for ps in sets:

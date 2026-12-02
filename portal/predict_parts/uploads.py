@@ -545,11 +545,24 @@ def upload_start(cfg, user, body, via=None) -> dict:
         # one open session per person, agent (None: the browser) and kind: an earlier one (other files) is given up.
         # Another agent's, or the browser's, is never touched (round 11 #65: the key was (person, kind) before)
         mine = [(p, m) for p, m in open_uploads(cfg) if m.get("owner") == user.get("id")]
+        gone = []
         for p, m in mine:
             pulling = (BOX.box_state(p, m) or {}).get("state") == "pulling"   # rclone is writing into it
             if (m.get("kind") == kind and (m.get("owner_via") or None) == via and not create_running(p.name)
                     and not pulling):
-                drop_upload(p, p.name)
+                gone.append((p, m))
+        # TODO #117: an agent's finished pull from Box that is not converted yet (`import-raw --no-create`) is never
+        # given up by its next upload: refused, naming it, before anything is dropped
+        pulled = [(p, m) for p, m in gone if via and (BOX.box_state(p, m) or {}).get("state") == "done"]
+        if pulled:
+            p, m = pulled[0]
+            b = m.get("box") or {}
+            raise Refusal(f"Your agent's upload {p.name} holds a finished pull from Box ({b.get('remote')}, "
+                          f"{b.get('n_files')} files) that is not converted yet. Convert it (create) or cancel it "
+                          f"first.", 409)
+        for p, _m in gone:
+            drop_upload(p, p.name)
+        gave_up = [p.name for p, _m in gone]
         if via:
             busy = [p for p, m in mine if m.get("owner_via") and p.is_dir()]
             if len(busy) >= AGENT_UPLOADS:
@@ -573,7 +586,10 @@ def upload_start(cfg, user, body, via=None) -> dict:
             raise
         with _UP_RES_LOCK:
             _UP_RES[uid] = res
-        return upload_state(d, meta)
+        st = upload_state(d, meta)
+        if gave_up:                                      # the earlier upload(s) this one replaced (TODO #117)
+            st["gave_up"] = gave_up
+        return st
 
 
 class Resync(Exception):
