@@ -54,6 +54,8 @@ FIELD_FILE = re.compile(r"_0_hm\.mrc(\.mdoc)?$", re.IGNORECASE)     # a SmartSco
 NOT_FIELD = "SmartScope: not a high-mag field (*_0_hm.mrc): an atlas, square or hole map"
 STAGE = ".box_pull"             # a SmartScope pull lands here (the files' own paths), then moves to files/<flat name>
 NAME_MAX = 150                  # an upload file name (uploads.safe_name)
+STAGE_MAX = 250                 # a staged path (<upload>/.box_pull/<path below the remote>): Windows long paths are off
+UPLOAD_ID_LEN = len("us_") + 12  # create.scratch: us_<6 bytes hex>, always this long
 _PULLS: dict = {}               # upload id -> thread (one pull per upload)
 _PULL_LOCK = threading.Lock()
 
@@ -142,20 +144,30 @@ def flat_name(folder: str, name: str) -> str:
 
 
 def smartscope_layout(items: list) -> str | None:
-    """What a folder's top-level listing says it is: "raw" (it holds *_0_hm.mrc.mdoc fields: a grid's raw/ folder),
-    "grid" (no montage sidecar, a raw/ sub-folder), "session" (no montage sidecar, grid folders <n>_<name> or
-    grid<N>), else None (a plain folder: listed as before)."""
+    """What a folder's top-level listing says it may be: "grid" (a raw/ sub-folder, and fields or no montage sidecar
+    here: both levels are listed), "raw" (it holds *_0_hm.mrc.mdoc fields: a grid's raw/ folder), "session" (no
+    montage sidecar, grid folders <n>_<name> or grid<N>), else None (a plain folder: listed as before). A "grid" or
+    "session" with no field below it is a plain folder after all (_smartscope -> None): a Glacios session with a
+    raw/ sub-folder is never SmartScope."""
     names = [str(it.get("Name") or "") for it in items if not it.get("IsDir")]
     dirs = [str(it.get("Name") or "") for it in items if it.get("IsDir")]
-    if any(CR.field_match(n) for n in names):
-        return "raw"
-    if any(n.lower().endswith((".mrc.mdoc", ".idoc")) for n in names):
-        return None
-    if any(x.lower() == "raw" for x in dirs):
+    fields = any(CR.field_match(n) for n in names)
+    montage = any(n.lower().endswith((".mrc.mdoc", ".idoc")) and not CR.field_match(n) for n in names)
+    if any(x.lower() == "raw" for x in dirs) and (fields or not montage):
         return "grid"
+    if fields:
+        return "raw"
+    if montage:
+        return None
     if any(is_grid_folder(x) for x in dirs):
         return "session"
     return None
+
+
+def stage_estimate(tmp_root) -> Path:
+    """Where a pull into a new upload under `tmp_root` (<raw base>/.portal) stages its files: the same length as the
+    real one (upload ids have one length), so a listing refuses exactly the paths the pull would."""
+    return Path(tmp_root) / ("u" * UPLOAD_ID_LEN) / STAGE
 
 
 def _size(it) -> int:
@@ -165,9 +177,9 @@ def _size(it) -> int:
         return 0
 
 
-def _smartscope(cfg_bi: dict, remote: str, items: list, layout: str, include, exclude) -> dict | None:
-    """list_remote for a SmartScope folder (module docstring). -> the listing, or None when a "session" holds no
-    field (it is then listed as a plain folder)."""
+def _smartscope(cfg_bi: dict, remote: str, items: list, layout: str, include, exclude, stage=None) -> dict | None:
+    """list_remote for a SmartScope folder (module docstring). -> the listing, or None when a "grid" or "session"
+    holds no field (it is then listed as a plain folder)."""
     segs = [x for x in remote.rstrip("/").replace(":", "/").split("/") if x]
     here = segs[-1] if segs else ""
     up = segs[-2] if len(segs) > 1 else ""
@@ -192,8 +204,8 @@ def _smartscope(cfg_bi: dict, remote: str, items: list, layout: str, include, ex
             parts = rel.split("/")
             if len(parts) in (2, 3) and is_grid_folder(parts[0]) and (len(parts) == 2 or parts[1].lower() == "raw"):
                 entries.append((parts[0], rel, parts[-1], _size(it)))
-        if not any(FIELD_FILE.search(n) for _f, _r, n, _s in entries):
-            return None
+    if not any(FIELD_FILE.search(n) for _f, _r, n, _s in entries):
+        return None
     files, left, seen, grid_of = [], [], {}, {}
     # a field both in <grid>/raw/ and beside it: the raw/ one is pulled, the other left out
     entries.sort(key=lambda e: (0 if "/raw/" in f"/{e[1].lower()}" else 1, e[1].lower()))
@@ -210,6 +222,10 @@ def _smartscope(cfg_bi: dict, remote: str, items: list, layout: str, include, ex
             left.append({"name": flat, "why": NOT_FIELD})
         elif len(flat) > NAME_MAX or NAME_BAD.search(flat) or REMOTE_BAD.search(rel):
             left.append({"name": flat, "why": "its name can't be an upload file name"})
+        elif stage is not None and len(str(Path(stage) / rel)) > STAGE_MAX:
+            left.append({"name": flat, "why": f"its path is too long to stage on the portal "
+                                              f"({len(str(Path(stage) / rel))} > {STAGE_MAX} characters; Windows "
+                                              f"long paths are off): move the session to a shorter Box folder"})
         elif flat.lower() in seen:
             left.append({"name": flat, "why": f"a second copy of {seen[flat.lower()]} (that one is pulled)"})
         else:
@@ -239,17 +255,19 @@ def _smartscope(cfg_bi: dict, remote: str, items: list, layout: str, include, ex
             "smartscope": {"layout": layout, "grids": [{"folder": k, **v} for k, v in sorted(grids.items())]}}
 
 
-def list_remote(cfg_bi: dict, remote: str, include=(), exclude=()) -> dict:
+def list_remote(cfg_bi: dict, remote: str, include=(), exclude=(), stage=None) -> dict:
     """The raw files directly in `remote` -> {"files": [{name, size}], "left": [{name, why}], "dirs": [name]}.
     include / exclude: shell patterns on the file name (case ignored); include empty = every file. "dirs": the
     sub-folder names (one level, never entered; at most BOX_MAX_DIRS), so the page can open a grid folder.
     A SmartScope folder (smartscope_layout) lists its high-mag fields below it instead: each file also carries
     "path" (below `remote`), its name is the flat <grid folder>__<file> (which the patterns match), and the listing
-    adds "smartscope": {"layout", "grids": [{folder, fields, bytes}]}."""
+    adds "smartscope": {"layout", "grids": [{folder, fields, bytes}]}. stage: the folder a pull would stage into
+    (start_pull: the upload's own; the page's listing: stage_estimate); a field whose staged path would pass
+    STAGE_MAX characters is left out, saying why."""
     items = _lsjson(cfg_bi, ["--max-depth", "1", remote])
     layout = smartscope_layout(items)
     if layout:
-        listed = _smartscope(cfg_bi, remote, items, layout, include, exclude)
+        listed = _smartscope(cfg_bi, remote, items, layout, include, exclude, stage)
         if listed is not None:
             return listed
     files, left, dirs = [], [], []
@@ -298,7 +316,7 @@ def box_state(d: Path, meta: dict) -> dict | None:
     b = meta.get("box")
     if not isinstance(b, dict):
         return None
-    out = {k: b.get(k) for k in ("remote", "state", "error", "started", "finished", "n_files", "bytes")}
+    out = {k: b.get(k) for k in ("remote", "state", "error", "started", "finished", "n_files", "bytes", "warning")}
     if b.get("state") == "pulling" and meta.get("id") not in _PULLS:
         try:
             age = time.time() - (d / META).stat().st_mtime
@@ -335,7 +353,7 @@ def start_pull(cfg_bi: dict, d: Path, meta: dict, remote: str, finish, others_pu
             return cur
         if others_pulling is not None:
             too_many_pulls(others_pulling())
-        listed = list_remote(cfg_bi, remote, include=[f for f in meta["declared"]])
+        listed = list_remote(cfg_bi, remote, include=[f for f in meta["declared"]], stage=d / STAGE)
         have = {f["name"]: f["size"] for f in listed["files"]}
         if have != meta["declared"]:
             raise Refusal("The Box folder does not hold exactly the files this upload declared (names and sizes). "
@@ -402,8 +420,14 @@ def _pull(cfg_bi, d: Path, uid: str, remote: str, names: list, finish, paths=Non
         for n in names:
             if n not in set(meta.get("done") or []):
                 finish(d, meta, n)
+        miss = sorted(set(names) - set(sha1))
+        warning = None
+        if miss:                                     # the copy was still checked against Box (rclone check)
+            warning = (f"Box SHA-1 not recorded for {len(miss)} of {len(names)} file(s) (rclone hashsum "
+                       + (f"failed: {_tail(r.stderr, 200)}" if r.returncode != 0 else "listed no hash for them")
+                       + "); the files were still checked against Box by rclone check")
         meta["box"].update({"state": "done", "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                            "sha1": sha1 or None, "error": None})
+                            "sha1": sha1 or None, "error": None, "warning": warning})
         PS.write_json_atomic(d / META, meta)
     except BaseException as e:                       # noqa: BLE001  (the state says why; the session stays to retry)
         try:

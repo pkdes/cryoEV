@@ -135,7 +135,73 @@ class SmartScope(unittest.TestCase):
         self.assertEqual([f["name"] for f in got["files"]], ["grid1-pos1.mrc"])
         self.assertEqual(got["dirs"], ["1_notes"])
 
+    def test_a_glacios_folder_with_a_raw_subfolder_is_a_montage_folder(self):
+        g = self.root / "Pujan" / "glacios"
+        (g / "raw").mkdir(parents=True)
+        (g / "raw" / "grid1-pos1.mrc").write_bytes(b"m" * 5)
+        (g / "raw" / "grid1-pos1.mrc.mdoc").write_bytes(b"[ZValue = 0]\nPieceCoordinates = 0 0 0\n")
+        (g / "notes.txt").write_bytes(b"n")
+        got = BOX.list_remote(self.bi, g.as_posix())
+        self.assertNotIn("smartscope", got)                         # exactly the plain listing of before
+        self.assertEqual((got["files"], got["dirs"]), ([], ["raw"]))
+        self.assertEqual(got["left"], [{"name": "notes.txt", "why": "not a raw file"}])
+        got = BOX.list_remote(self.bi, (g / "raw").as_posix())       # its raw/ folder: plain montages too
+        self.assertNotIn("smartscope", got)
+        self.assertEqual([f["name"] for f in got["files"]], ["grid1-pos1.mrc", "grid1-pos1.mrc.mdoc"])
+
+    def test_a_grid_folder_with_fields_at_both_levels(self):
+        g = self.s / "4_HEK293_noPLL"
+        for n, b in field("HEK293_noPLL_square212_hole17").items():      # a copy of a raw/ field beside raw/
+            (g / n).write_bytes(b + b" copy")
+        for n, b in field("HEK293_noPLL_square300_hole1").items():       # a field only at the top level
+            (g / n).write_bytes(b)
+        got = BOX.list_remote(self.bi, g.as_posix())
+        self.assertEqual(got["smartscope"]["layout"], "grid")
+        paths = {f["name"]: f["path"] for f in got["files"]}
+        self.assertEqual(paths["4_HEK293_noPLL__HEK293_noPLL_square212_hole17_0_hm.mrc"],
+                         "raw/HEK293_noPLL_square212_hole17_0_hm.mrc")      # raw/ wins the name
+        self.assertEqual(paths["4_HEK293_noPLL__HEK293_noPLL_square300_hole1_0_hm.mrc"],
+                         "HEK293_noPLL_square300_hole1_0_hm.mrc")           # merged
+        self.assertTrue(any(x["why"].startswith("a second copy of raw/") for x in got["left"]), got["left"])
+        self.assertEqual(got["smartscope"]["grids"], [{"folder": "4_HEK293_noPLL", "fields": 3,
+                                                       "bytes": sum(f["size"] for f in got["files"])}])
+
+    def test_a_staged_path_over_the_limit_is_left_out(self):
+        stage = self.tmp / "x" / ("p" * 150) / BOX.STAGE
+        got = BOX.list_remote(self.bi, self.remote, stage=stage)
+        self.assertEqual(got["files"], [])
+        self.assertTrue(all("too long to stage" in x["why"] for x in got["left"] if "hole" in x["name"]
+                            and "lone" not in x["why"] and "without" not in x["why"]), got["left"])
+        ok = BOX.list_remote(self.bi, self.remote, stage=self.tmp / BOX.STAGE)     # a short one: all there
+        self.assertEqual([f["name"] for f in ok["files"]], self.WANT)
+        self.assertEqual(len(str(BOX.stage_estimate(self.tmp))), len(str(self.tmp / "us_0123456789ab" / BOX.STAGE)))
+
     # ---- the pull
+    def test_a_failed_hashsum_is_a_warning(self):
+        listed = BOX.list_remote(self.bi, self.remote, include=["6_*"])
+        d = self.tmp / "portal" / "us_ss0002"
+        (d / BOX.FILES).mkdir(parents=True)
+        meta = {"id": d.name, "kind": "raw", "owner": "pujan", "done": [], "skipped": [],
+                "declared": {f["name"]: f["size"] for f in listed["files"]}}
+        (d / BOX.META).write_text(json.dumps(meta), encoding="utf-8")
+        real = BOX._rclone
+
+        def no_hash(cfg, args, timeout=None):
+            if args[0] == "hashsum":
+                args = ["hashsum", "sha1", self.tmp.as_posix() + "/nope", *args[3:]]
+            return real(cfg, args, timeout)
+        BOX._rclone = no_hash
+        self.addCleanup(setattr, BOX, "_rclone", real)
+        BOX.start_pull(self.bi, d, meta, self.remote, lambda d_, m, n: m.setdefault("done", []).append(n))
+        end = time.time() + 60
+        while BOX.box_state(d, json.loads((d / BOX.META).read_text(encoding="utf-8")))["state"] == "pulling":
+            self.assertLess(time.time(), end)
+            time.sleep(0.2)
+        st = BOX.box_state(d, json.loads((d / BOX.META).read_text(encoding="utf-8")))
+        self.assertEqual(st["state"], "done", st)
+        self.assertIn("Box SHA-1 not recorded for 2 of 2", st["warning"])
+        self.assertTrue((d / BOX.FILES / self.WANT[6]).is_file())
+
     def test_pull_by_path_into_flat_names(self):
         listed = BOX.list_remote(self.bi, self.remote)
         d = self.tmp / "portal" / "us_ss0001"

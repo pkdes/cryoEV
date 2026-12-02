@@ -626,12 +626,19 @@ def find_montages(inputs, core, recipe_layout=None):
                 return m
         return None
 
-    def take_field(side) -> bool:
+    def take_field(side, base=None) -> bool:
         m, w = field_ref(side, core)
         if m is None:
             return False
         warnings.extend(w)
-        chosen.setdefault(_key(side), m)
+        if _key(side) not in chosen:
+            # MANIFEST source_rel: the frame's path below the folder it was found in (a named file: its name)
+            frame = field_frame(m)
+            try:
+                m.source_rel = frame.relative_to(base).as_posix() if base is not None else frame.name
+            except ValueError:
+                m.source_rel = frame.name
+            chosen[_key(side)] = m
         return True
 
     for raw in inputs:
@@ -639,7 +646,7 @@ def find_montages(inputs, core, recipe_layout=None):
         if p.is_dir():
             unknown, n_fields = [], 0
             for side in sorted(list(p.glob("*.mdoc")) + list(p.glob("*.idoc"))):
-                if take_field(side):
+                if take_field(side, p):
                     n_fields += 1
                     continue
                 m = from_layouts(side)
@@ -650,7 +657,7 @@ def find_montages(inputs, core, recipe_layout=None):
             others = []                          # SmartScope's own layout: fields one or two folders down
             for d in smartscope_dirs(p):
                 for f in _files_in(d):
-                    if field_match(f.name) and take_field(f):
+                    if field_match(f.name) and take_field(f, p):
                         n_fields += 1
                     else:
                         others.append(f)
@@ -846,6 +853,43 @@ def field_labels(montages) -> dict:
         if is_field(m) and getattr(m, "field_label", None):
             out.setdefault(int(m.grid), m.field_label)
     return out
+
+
+FIELD_COLUMNS = ("source_sha1", "source_rel")
+
+
+def _sha1(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def field_provenance(manifest: Path, montages) -> list:
+    """A conversion with SmartScope fields: MANIFEST.csv gets source_sha1 (SHA-1 of the field's .mrc, computed here)
+    and source_rel (its path below the input folder it was found in; a named file: its name), empty on a montage's
+    rows. Rewritten in place with the export's own csv form. -> the rows. Never called for montages only, so their
+    MANIFEST stays the export's, byte for byte."""
+    rows = _read_manifest(manifest)
+    with open(manifest, newline="", encoding="utf-8") as fh:
+        head = next(csv.reader(fh))
+    by_name = {m.basename: m for m in montages if is_field(m)}
+    sums = {}
+    for r in rows:
+        m = by_name.get(r.get("montage"))
+        if m is None:
+            r.update({k: "" for k in FIELD_COLUMNS})
+            continue
+        frame = field_frame(m)
+        if m.basename not in sums:
+            sums[m.basename] = _sha1(frame)
+        r.update(source_sha1=sums[m.basename], source_rel=getattr(m, "source_rel", None) or frame.name)
+    with open(manifest, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=[*head, *(k for k in FIELD_COLUMNS if k not in head)])
+        w.writeheader()
+        w.writerows(rows)
+    return rows
 
 
 def write_labels(path: Path, labels: dict):
@@ -1046,6 +1090,8 @@ def _convert(inputs, out_dir, recipe, sample_key, gpu, processing_repo_dir, tee,
                 raise ConvertError(f"pipeline MANIFEST row without its tile or nm/px: {r.get('output_name')}")
         for r in rows:
             os.replace(small / r["output_name"], out_dir / r["output_name"])
+        if any(is_field(m) for m in montages):     # SmartScope provenance columns; a montage MANIFEST is untouched
+            rows = field_provenance(small / MANIFEST, montages)
         os.replace(small / MANIFEST, out_dir / MANIFEST)
         if conv_json is not None:                # overrides that can't be recorded fail the conversion
             w = record_or_fail(conv_json, params, effective, variant)

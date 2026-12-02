@@ -8,6 +8,7 @@
     (and from a sample key that names only some grids). Known answer: when the processing repo holds the stopgap
     smartscope_hm_tiles.py, convert_raw's tile is md5-identical to the stopgap's render of the same frame.
 """
+import hashlib
 import importlib.util
 import io
 import json
@@ -188,6 +189,13 @@ class Stub(unittest.TestCase):
         s = smartscope_session(self.tmp)
         out, mont, acq = self.tmp / "out", self.tmp / "mont", self.tmp / "acq.json"
         res = self.convert([s], out, montages_out=mont, acquisition_out=acq)
+        rows = {r["montage"]: r for r in T.read_manifest(out)}          # provenance: the frame's own sha1 + path
+        r = rows["grid5_HEK293_noPLL_square212_hole17"]
+        frame = s / "5_HEK293_noPLL" / "raw" / "HEK293_noPLL_square212_hole17_0_hm.mrc"
+        self.assertEqual((r["source_sha1"], r["source_rel"]),
+                         (hashlib.sha1(frame.read_bytes()).hexdigest(),
+                          "5_HEK293_noPLL/raw/HEK293_noPLL_square212_hole17_0_hm.mrc"))
+        self.assertNotEqual(r["source_sha1"], rows["grid4_HEK293_noPLL_square212_hole17"]["source_sha1"])
         self.assertEqual(res["montages"], SESSION_FIELDS)
         self.assertEqual(res["fields"], SESSION_FIELDS)
         # 3.681 A/px is exactly 0.5x the default recipe's 7.362: inside its range (said, not refused)
@@ -211,6 +219,8 @@ class Stub(unittest.TestCase):
             self.assertIs(edt.load_tiles, orig)
         res = self.convert([self.raw], self.tmp / "out")
         self.assertEqual(res["fields"], [])
+        head = (self.tmp / "out" / "MANIFEST.csv").read_text(encoding="utf-8").splitlines()[0]
+        self.assertNotIn("source_sha1", head)                       # a montage MANIFEST is the export's own
 
 
 @unittest.skipUnless(os.environ.get(CR.REPO_ENV), f"{CR.REPO_ENV} not set: real-pipeline tests skipped")
