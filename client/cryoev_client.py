@@ -252,26 +252,36 @@ class Client:
                    timeout: float = 4 * 3600.0, every: float = 10.0, progress=None):
         """A raw upload whose files the portal pulls from Box itself (no bytes through this computer), then (create)
         the conversion, as a raw upload's. fields: the raw form's (session, recipe, gpu, sample_<grid>).
-        -> {"upload", "box": the pull's state, "conversion": id or None, "href"}. Raises ApiError, TimeoutError."""
+        -> {"upload", "box": the pull's state, "conversion": id or None, "href", "gave_up": [the earlier open
+        upload ids this one replaced, or that the portal swept]}. A failed pull is returned (box state "failed").
+        Raises ApiError, TimeoutError (an earlier finished pull of this agent not converted yet: ApiError 409,
+        nothing replaced). An error after the upload was opened carries .upload and .gave_up (TODO #117: what was
+        given up is never lost from view)."""
         listed = self.box_list(remote, include, exclude)
         if not listed["files"]:
             raise ApiError(400, "no raw files match in that Box folder")
         decl = [{"name": f["name"], "size": f["size"]} for f in listed["files"]]
         st = self.post_json("/predict/api/upload", {"kind": "raw", "fields": dict(fields), "files": decl})
         uid = st["upload"]
-        box = self.post_json(f"/predict/api/upload/{_seg(uid)}/box", {"remote": listed["remote"]})["box"]
-        end = time.monotonic() + timeout
-        while box and box.get("state") == "pulling":
-            if time.monotonic() > end:
-                raise TimeoutError(f"upload {uid}: still pulling from Box")
-            time.sleep(every)
-            box = self.upload_state(uid).get("box") or {}
-            if progress:
-                progress(box)
-        out = {"upload": uid, "box": box, "conversion": None, "href": None}
-        if (box or {}).get("state") != "done" or not create:
-            return out
-        href = self.post_json(f"/predict/api/upload/{_seg(uid)}/create", {}).get("href") or ""
+        out = {"upload": uid, "box": None, "conversion": None, "href": None,
+               "gave_up": list(st.get("gave_up") or [])}
+        try:
+            box = self.post_json(f"/predict/api/upload/{_seg(uid)}/box", {"remote": listed["remote"]})["box"]
+            end = time.monotonic() + timeout
+            while box and box.get("state") == "pulling":
+                if time.monotonic() > end:
+                    raise TimeoutError(f"upload {uid}: still pulling from Box")
+                time.sleep(every)
+                box = self.upload_state(uid).get("box") or {}
+                if progress:
+                    progress(box)
+            out["box"] = box
+            if (box or {}).get("state") != "done" or not create:
+                return out
+            href = self.post_json(f"/predict/api/upload/{_seg(uid)}/create", {}).get("href") or ""
+        except Exception as e:
+            e.upload, e.gave_up = uid, out["gave_up"]
+            raise
         out["href"] = href
         out["conversion"] = location_part(href, r"^/predict/convert/([^/]+)/")
         return out

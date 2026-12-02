@@ -517,7 +517,9 @@ def upload_start(cfg, user, body, via=None) -> dict:
         raise Refusal("Unknown upload.", 400)
     if kind == "raw" and user.get("role") not in RAW_ROLES:
         raise Refusal("Converting raw images is for advanced users and the admin.", 403)
-    sweep_scratch(cfg)
+    swept = []
+    sweep_scratch(cfg, dropped=swept)
+    swept = [x["upload"] for x in swept if x.get("owner") == user.get("id")]     # named in "gave_up" (TODO #117)
     if kind == "raw" and body.get("box") is True:                # the page's Box import: refused before any hold
         BOX.too_many_pulls(len(pulling_uploads(cfg, user)))
     fields = clean_fields(body.get("fields"))
@@ -545,11 +547,24 @@ def upload_start(cfg, user, body, via=None) -> dict:
         # one open session per person, agent (None: the browser) and kind: an earlier one (other files) is given up.
         # Another agent's, or the browser's, is never touched (round 11 #65: the key was (person, kind) before)
         mine = [(p, m) for p, m in open_uploads(cfg) if m.get("owner") == user.get("id")]
+        gone = []
         for p, m in mine:
             pulling = (BOX.box_state(p, m) or {}).get("state") == "pulling"   # rclone is writing into it
             if (m.get("kind") == kind and (m.get("owner_via") or None) == via and not create_running(p.name)
                     and not pulling):
-                drop_upload(p, p.name)
+                gone.append((p, m))
+        # TODO #117: an agent's finished pull from Box that is not converted yet (`import-raw --no-create`) is never
+        # given up by its next upload: refused, naming it, before anything is dropped
+        pulled = [(p, m) for p, m in gone if via and (BOX.box_state(p, m) or {}).get("state") == "done"]
+        if pulled:
+            p, m = pulled[0]
+            b = m.get("box") or {}
+            raise Refusal(f"Your agent's upload {p.name} holds a finished pull from Box ({b.get('remote')}, "
+                          f"{b.get('n_files')} files) that is not converted yet. Convert it from the portal's "
+                          f"Uploads page, or cancel it: python -m cryoev import-raw --cancel {p.name}", 409)
+        for p, _m in gone:
+            drop_upload(p, p.name)
+        gave_up = swept + [p.name for p, _m in gone]
         if via:
             busy = [p for p, m in mine if m.get("owner_via") and p.is_dir()]
             if len(busy) >= AGENT_UPLOADS:
@@ -573,7 +588,10 @@ def upload_start(cfg, user, body, via=None) -> dict:
             raise
         with _UP_RES_LOCK:
             _UP_RES[uid] = res
-        return upload_state(d, meta)
+        st = upload_state(d, meta)
+        if gave_up:                                      # the earlier upload(s) this one replaced (TODO #117)
+            st["gave_up"] = gave_up
+        return st
 
 
 class Resync(Exception):
@@ -750,9 +768,23 @@ def upload_create(cfg, user, d: Path, meta: dict) -> str:
 
 
 # ---------------------------------------------------------------- the start-up sweep
-def sweep_scratch(cfg, max_age_s=SCRATCH_MAX_AGE_S) -> int:
+def _held_pull(p: Path) -> bool:
+    """An upload session holding a finished pull from Box (box state "done"), not converted yet."""
+    try:
+        meta = _read_json(p / UPLOAD_META)
+    except Exception:                                # noqa: BLE001  (unreadable: an ordinary stale session)
+        return False
+    return isinstance(meta, dict) and isinstance(meta.get("box"), dict) and meta["box"].get("state") == "done"
+
+
+def sweep_scratch(cfg, max_age_s=SCRATCH_MAX_AGE_S, dropped=None) -> int:
     """Remove <root>/.portal/* left by a portal that stopped mid-upload, and upload sessions never finished (no
-    "create"), older than max_age_s (a session: since its last request; its disk hold goes too). -> how many."""
+    "create"), older than max_age_s (a session: since its last request; its disk hold goes too). -> how many.
+    An upload session holding a finished pull from Box (TODO #117: `import-raw --no-create`, converted later from
+    the portal) is kept for the raw keep days (CJ_RAW_KEEP_DAYS, runner.keep_days; at least max_age_s) instead.
+    dropped: a list that gets {"upload", "owner", "via", "why"} for every upload session removed."""
+    held_s = max(max_age_s, RUNNER.keep_days(cfg) * 86400)
+
     def age(p: Path) -> float:
         t = p.stat().st_mtime
         try:
@@ -763,8 +795,12 @@ def sweep_scratch(cfg, max_age_s=SCRATCH_MAX_AGE_S) -> int:
     old = []
     for tmp in tmp_dirs(cfg):                        # the predict root's .portal and the raw root's
         try:
-            old += [p for p in tmp.iterdir() if p.is_dir() and p.name.startswith(("up_", "sel_", "us_"))
-                    and age(p) > max_age_s]
+            for p in tmp.iterdir():
+                if not (p.is_dir() and p.name.startswith(("up_", "sel_", "us_"))):
+                    continue
+                a = age(p)
+                if a > max_age_s and (a > held_s or not (UPLOAD_RE.match(p.name) and _held_pull(p))):
+                    old.append(p)
         except Exception:                            # no root configured or not there yet: nothing to sweep
             continue
     try:                                             # a set half built when the portal stopped (no create is running)
@@ -781,6 +817,14 @@ def sweep_scratch(cfg, max_age_s=SCRATCH_MAX_AGE_S) -> int:
     for p in old:
         if UPLOAD_RE.match(p.name):
             if not create_running(p.name):
+                if dropped is not None:
+                    try:
+                        m = _read_json(p / UPLOAD_META)
+                    except Exception:                # noqa: BLE001
+                        m = None
+                    m = m if isinstance(m, dict) else {}
+                    dropped.append({"upload": p.name, "owner": m.get("owner"), "via": m.get("owner_via"),
+                                    "why": "unused past its time limit (swept)"})
                 drop_upload(p, p.name)
         elif p.exists():
             shutil.rmtree(p, ignore_errors=True)

@@ -787,7 +787,8 @@ def routes(ctx) -> list:
             bi = await run_in_threadpool(BOX.config)
             remote = BOX.check_remote(bi, user, body.get("remote"))
             pats = lambda k: [str(x) for x in (body.get(k) or []) if isinstance(x, str)][:50]   # noqa: E731
-            return ctx.json(await run_in_threadpool(BOX.list_remote, bi, remote, pats("include"), pats("exclude")))
+            return ctx.json(await run_in_threadpool(BOX.list_remote, bi, remote, pats("include"), pats("exclude"),
+                                                    BOX.stage_estimate(raw_base(cfg) / PORTAL_TMP)))
         except Refusal as e:
             return refusal_json(e, user, False)
 

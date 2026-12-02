@@ -100,12 +100,12 @@ gets `403 "This token is read-only..."`.
 
 | Route | Client method | What it does |
 |---|---|---|
-| `POST /predict/api/upload` | `upload(files, ...)` | opens an upload session (tiles: 8-bit PNG/JPEG; raw: advanced) |
+| `POST /predict/api/upload` | `upload(files, ...)` | opens an upload session (tiles: 8-bit PNG/JPEG; raw: advanced). The answer's `gave_up` names every earlier upload of this person that the start gave up: the same agent's (or browser's) open upload of the same kind that this one replaced, and any the scratch sweep removed. An agent's earlier finished Box pull not converted yet is not replaced: 409 naming it, with how to convert or cancel it (TODO #117); the sweep keeps a finished pull the raw keep days (`CJ_RAW_KEEP_DAYS`) |
 | `POST /predict/api/upload/{uid}/file?name=&offset=` | (inside `upload`) | one piece of one file |
 | `GET /predict/api/upload/{uid}` | `upload_state(uid)` | what has arrived |
 | `POST /predict/api/upload/{uid}/create` | `upload(..., create=True)` | starts the analysis (tiles) or the conversion (raw) |
 | `POST /predict/api/upload/{uid}/cancel` | `cancel_upload(uid)` | gives the upload up |
-| `POST /predict/api/box/list` | `box_list(remote, include, exclude)` | the raw files in a Box folder the portal may read (people and roots in `~/.cryoev/box_import.json`) |
+| `POST /predict/api/box/list` | `box_list(remote, include, exclude)` | the raw files in a Box folder the portal may read (people and roots in `~/.cryoev/box_import.json`). A SmartScope folder lists its high-mag fields below it: each file has `name` = `<grid folder>__<file>` (what the upload declares, and what the patterns match) and `path` (below the folder), plus `smartscope: {layout, grids: [{folder, fields, bytes}]}`. A field whose staged path on the portal would pass 250 characters is left out, saying why. A pull's `box` state carries `warning` when Box SHA-1 could not be read (the copy is still checked against Box) |
 | `POST /predict/api/upload/{uid}/box` | `import_box(...)` | the portal pulls a raw upload's declared files from that Box folder (rclone, read only), checks them against Box SHA-1; poll `GET /predict/api/upload/{uid}` (`box.state`), then `create` |
 | `GET /predict/api/preparing/{tid}` | `preparing(tid)`, `wait(tid)` | the new set's progress; `href` names the set when done |
 | `GET /predict/new/session/{key}/?json=1` | `session_form(key)` | a session's form data: `sig`, its samples, the models you may pick (an agent gets 404 without `json=1`) |
