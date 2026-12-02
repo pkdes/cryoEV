@@ -184,6 +184,39 @@ class Panel(TPC.Base):
         self.assertFalse(second.exists())
 
 
+    def test_the_sweep_keeps_a_finished_pull_for_the_keep_days(self):
+        """TODO #117 QC: a finished pull not converted yet outlives the 1 h scratch sweep (the raw keep days); what
+        the sweep does drop for this person is named in the next upload's "gave_up"."""
+        decl = [{"name": "grid1-pos1.mrc", "size": 4096}, {"name": "grid1-pos1.mrc.mdoc", "size": len(TPC.MDOC)}]
+        body = {"kind": "raw", "fields": {"session": "20261125", "recipe": "default"}, "files": decl}
+
+        def start():
+            r = self.jpost("/predict/api/upload", body, "advanced")
+            self.assertEqual(r.status_code, 200, r.text)
+            return r.json()
+
+        def age(d, hours):
+            t = time.time() - hours * 3600
+            for p in (d, d / BOX.META):
+                os.utime(p, (t, t))
+        held = start()["upload"]
+        d = P.upload_dir(self.w.cfg, held)
+        meta = json.loads((d / BOX.META).read_text(encoding="utf-8"))
+        meta["box"] = {"remote": self.remote, "state": "done", "n_files": 2, "bytes": 5000}
+        (d / BOX.META).write_text(json.dumps(meta), encoding="utf-8")
+        age(d, 3)                                                     # past the 1 h sweep, inside 7 keep days
+        self.assertEqual(P.sweep_scratch(self.w.cfg), 0)
+        self.assertTrue(d.is_dir())
+        age(d, 24 * 8)                                                # past the keep days: swept, and said
+        dropped = []
+        self.assertEqual(P.sweep_scratch(self.w.cfg, dropped=dropped), 1)
+        self.assertFalse(d.exists())
+        self.assertEqual([(x["upload"], x["owner"]) for x in dropped], [(held, "adv")])   # "advanced" is user adv
+        # an ordinary stale upload of this person, swept by the next start: named in its gave_up
+        stale = start()["upload"]
+        age(P.upload_dir(self.w.cfg, stale), 2)
+        self.assertIn(stale, start().get("gave_up") or [])
+
     def test_at_most_two_pulls_per_person(self):
         decl = [{"name": "grid1-pos1.mrc", "size": 4096}, {"name": "grid1-pos1.mrc.mdoc", "size": len(TPC.MDOC)}]
         body = {"kind": "raw", "fields": {"session": "20261125", "recipe": "default"}, "files": decl}

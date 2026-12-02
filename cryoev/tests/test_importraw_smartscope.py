@@ -29,5 +29,27 @@ class DryRun(unittest.TestCase):
         self.assertNotIn("HEK_square7.mrc", out)          # the left-out maps are counted, not listed
 
 
+class Cancel(unittest.TestCase):
+    def test_cancel_dry_run_writes_nothing_and_needs_no_from(self):
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+        env = {k: v for k, v in os.environ.items() if k not in ("CRYOEV_URL", "CRYOEV_TOKEN")}
+        repo = Path(__file__).resolve().parent.parent.parent
+        p = subprocess.run([sys.executable, "-m", "cryoev", "import-raw", "--cancel", "us_0123456789ab"], cwd=repo,
+                           env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("would cancel upload us_0123456789ab", p.stdout)
+        self.assertIn("DRY RUN: nothing was written", p.stdout)
+        p = subprocess.run([sys.executable, "-m", "cryoev", "import-raw", "--cancel", "../x"], cwd=repo, env=env,
+                           capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(p.returncode, 0)
+        p = subprocess.run([sys.executable, "-m", "cryoev", "import-raw"], cwd=repo, env=env,
+                           capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--from and --session", p.stdout + p.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,12 @@ A SmartScope session (or grid, or raw/) folder is listed as its high-mag fields 
 box_import.smartscope_layout), pulled as <grid folder>__<file>; --include / --exclude match that name. The dry run
 counts fields per grid folder and what is left out by reason.
 
+--no-create leaves the pulled upload open: convert it from the portal's Uploads page. (Converting an existing upload
+from the CLI is not available yet: TODO.) An agent's finished pull that is not converted is never given up by its
+next upload (the portal refuses, naming it) and is kept the raw keep days (CJ_RAW_KEEP_DAYS); to let it go:
+
+  python -m cryoev import-raw --cancel <upload id> [--do]
+
 Dry run (no portal needed): lists the folder with this machine's rclone and the Box config, and prints what would be
 pulled. --do: the portal API with a read + write token ($CRYOEV_URL, $CRYOEV_TOKEN; docs/API.md), the person's own.
 
@@ -24,8 +30,11 @@ from cryoev import common as CM
 
 def add(sub):
     p = sub.add_parser("import-raw", help="a raw session from Box into a conversion (portal-side pull; write)")
-    p.add_argument("--from", dest="remote", required=True, help='rclone path, e.g. "box:Carney Lab Shared/..."')
-    p.add_argument("--session", required=True, help="the imaging date YYYYMMDD (or YYYYMMDD-n)")
+    p.add_argument("--from", dest="remote", help='rclone path, e.g. "box:Carney Lab Shared/..." (required unless '
+                                                 '--cancel)')
+    p.add_argument("--session", help="the imaging date YYYYMMDD (or YYYYMMDD-n) (required unless --cancel)")
+    p.add_argument("--cancel", metavar="UPLOAD", help="cancel one of your open uploads (e.g. a --no-create pull) "
+                                                      "instead of importing")
     p.add_argument("--samples", default="", help='"1=label,2=label": the sample on each grid')
     p.add_argument("--include", default="", help="comma-separated name patterns (default: every raw file)")
     p.add_argument("--exclude", default="*atlas*", help='comma-separated name patterns (default "*atlas*")')
@@ -90,7 +99,52 @@ def _box():
     return BOX
 
 
+def _client(who):
+    url, tok = os.environ.get("CRYOEV_URL"), os.environ.get("CRYOEV_TOKEN")
+    if not url or not tok:
+        raise CM.CliError("--do talks to the portal: set CRYOEV_URL and CRYOEV_TOKEN (a read + write token of "
+                          f"{who}'s own; docs/API.md)")
+    C = CM.load("cryoev_client", "client/cryoev_client.py")
+    return url, C.Client(url, tok)
+
+
+def cancel(a) -> int:
+    """--cancel <upload id>: one of the person's own open uploads given up, through the portal's cancel (it answers
+    404 for an upload that is not theirs). Dry run: says what would be cancelled and, when the portal is reachable
+    ($CRYOEV_URL / $CRYOEV_TOKEN), what that upload holds now."""
+    uid = a.cancel.strip()
+    if not uid or any(c in uid for c in "/\?#") or uid in (".", ".."):
+        raise CM.CliError(f"--cancel: {uid!r} is not an upload id")
+
+    def plan() -> int:
+        print(f"would cancel upload {uid} (its staged files are deleted; nothing on Box is touched)")
+        if not (os.environ.get("CRYOEV_URL") and os.environ.get("CRYOEV_TOKEN")):
+            print("(not checked: set CRYOEV_URL and CRYOEV_TOKEN to see what it holds)")
+            return 0
+        try:
+            st = _client(None)[1].upload_state(uid)
+        except Exception as e:                       # noqa: BLE001  (404: not yours, or gone)
+            print(f"refused: the portal does not show you an upload {uid} ({e})")
+            return 2
+        box = st.get("box") or {}
+        print(f"it holds: {st.get('kind')} upload, {len(st.get('done') or [])} file(s) done"
+              + (f", a pull from {box.get('remote')} ({box.get('state')}, {box.get('n_files')} files)" if box else ""))
+        return 0
+
+    def act(who, via):
+        _url, c = _client(who)
+        c.cancel_upload(uid)
+        print(f"upload {uid} cancelled")
+        return 0, {"upload": uid, "cancelled": True}
+
+    return CM.run_write(a, "import-raw-cancel", uid, {"upload": uid}, plan, act)
+
+
 def run(a) -> int:
+    if getattr(a, "cancel", None):
+        return cancel(a)
+    if not a.remote or not a.session:
+        raise CM.CliError("import-raw needs --from and --session (or --cancel <upload id>)")
     inc, exc = _pats(a.include), _pats(a.exclude)
     f = fields(a)
 
@@ -124,26 +178,37 @@ def run(a) -> int:
         return 0 if listed["files"] else 2
 
     def act(who, via):
-        url, tok = os.environ.get("CRYOEV_URL"), os.environ.get("CRYOEV_TOKEN")
-        if not url or not tok:
-            raise CM.CliError("--do talks to the portal: set CRYOEV_URL and CRYOEV_TOKEN (a read + write token of "
-                              f"{who}'s own; docs/API.md)")
-        C = CM.load("cryoev_client", "client/cryoev_client.py")
-        c = C.Client(url, tok)
+        url, c = _client(who)
 
         def progress(box):
             print(f"  box pull: {box.get('state')}", file=sys.stderr)
-        out = c.import_box(a.remote, f, inc, exc, create=not a.no_create, progress=progress)
-        for g in out.get("gave_up") or []:          # TODO #117: never silent
-            print(f"gave up your agent's earlier open upload {g} (not converted; replaced by this one)")
+
+        def said(gave_up):                           # TODO #117: never silent
+            for g in gave_up or []:
+                print(f"gave up your earlier open upload {g} (not converted: replaced by this one, or swept)")
+        try:
+            out = c.import_box(a.remote, f, inc, exc, create=not a.no_create, progress=progress)
+        except Exception as e:
+            said(getattr(e, "gave_up", None))
+            if getattr(e, "upload", None):
+                print(f"upload {e.upload} is open: convert it from the portal's Uploads page, or "
+                      f"python -m cryoev import-raw --cancel {e.upload}", file=sys.stderr)
+            raise
+        said(out.get("gave_up"))
         box = out.get("box") or {}
         print(f"upload {out['upload']}: pull {box.get('state')}" + (f" ({box.get('error')})" if box.get("error")
                                                                       else ""))
+        if box.get("warning"):
+            print(f"warning: {box['warning']}")
         if out.get("conversion"):
             print(f"conversion {out['conversion']} started: {url.rstrip('/')}{out['href']}")
+        elif box.get("state") == "done":
+            print(f"upload {out['upload']} holds the pull: convert it from the portal's Uploads page, or let it go "
+                  f"with python -m cryoev import-raw --cancel {out['upload']}")
         rc = 0 if box.get("state") == "done" else 2
         return rc, {"upload": out["upload"], "conversion": out.get("conversion"), "box_state": box.get("state"),
-                    "files": box.get("n_files"), "bytes": box.get("bytes"), "gave_up": out.get("gave_up") or []}
+                    "files": box.get("n_files"), "bytes": box.get("bytes"), "gave_up": out.get("gave_up") or [],
+                    "warnings": [box["warning"]] if box.get("warning") else []}
 
     return CM.run_write(a, "import-raw", a.remote, {"session": a.session, "include": inc, "exclude": exc,
                                                     "samples": samples(a.samples), "recipe": a.recipe,
