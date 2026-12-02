@@ -287,6 +287,27 @@ python -m jobs.convert_raw --in <files or dirs> --out <new dir> [--recipe defaul
   - With `CJ_PROCESSING_REPO` set, synthetic MRC and TIFF montages go through the real pipeline. Known answer: tile size = source / (14.724 / PixelSpacing), nm/px 1.4724, an 8-bit greyscale PNG.
   - **Known-answer control:** with `CJ_CONVERT_CONTROL_DIR` set to a session that already has its 3d tiles, one montage (`CJ_CONVERT_CONTROL_MONTAGE`, default `grid1-pos1`) is converted again. It must be md5-identical to the delivered tiles, with the same nm/px, on the compute the delivered MANIFEST names. The test only reads that folder.
 
+### SmartScope sessions (TODO #116)
+A SmartScope session converts like a montage session: pass the session folder, a grid folder, a grid's `raw/` folder or the field files.
+```powershell
+python -m jobs.convert_raw --in "<...>\20260416_20260416_Pujan" --out <new dir> [--sample-key <sample_key.csv>] [--gpu]
+```
+- **Fields.** Only high-mag fields are converted: `*_0_hm.mrc` + `.mrc.mdoc`, one frame each (5760×4092 at 3.681 Å/px, 11,000×), a sidecar with no `PieceCoordinates`. Each field is **one tile, not stitched**.
+  - Found in `<session>\<n>_<grid name>\raw\`, `<grid>\raw\`, beside the grid folder's files, and in a flattened copy `<dir>\grid<N>\`.
+  - Atlas, square and hole maps, `ctf.mrc`, `*.pkl`, `pngs\` are skipped and counted in one warning (`SmartScope: skipped N file(s)...`). A map named directly is skipped with a warning, not refused.
+  - A sidecar named `*_0_hm.mrc.mdoc` that places pieces stays a montage.
+  - A field with more than one frame, or without its `.mrc` beside it, is refused.
+- **Pixels.** The same as a montage tile: `export_detector_tiles.render_ref` → clean pass (clip levels) → denoised pass inheriting them → INTER_AREA to 14.724 Å/px → PNG. Only the frame is read by convert_raw (`load_field`: `mrcfile.mmap`, the recipe's dtype), because `cryoem_core.load_tiles` needs `PieceCoordinates`. Pixel size and magnification come from the mdoc. The tiles are md5-identical to the stopgap `smartscope_hm_tiles.py` on the same compute.
+- **Grid.** `grid-N_` in the field name; else the grid folder's leading `<n>_` (`6_HEK293_PLL` → 6), or `grid<N>`; else 0 with a warning. When the two disagree, the field name wins (warning).
+- **Names.** The montage name carries the grid: `grid4_HEK293_noPLL_square212_hole17` (a `grid-1_...` field keeps its own). So grids 4 and 5, which share the grid name `HEK293_noPLL`, never collide. Tiles end in `_r0c0_t00` like any one-tile montage.
+- **Sample label.** From `--sample-key`; for a grid the key does not name (or with no key), the grid folder's name after `<n>_` (`HEK293_PLL`; warning). `MANIFEST.csv` has the same columns as a montage conversion.
+- **Portal pulls.** A Box pull flattens `<grid folder>\raw\<file>` to `<grid folder>__<file>` (`portal/predict_parts/box_import.py`); convert_raw reads the grid and label back from that name. The frame is always the sidecar's own pair, never its `ImageFile`.
+- **Sampling.** 3.681 Å/px is exactly 0.5× the default recipe's 7.362 Å/px, the edge of the default recipe's range: it passes, with the usual "not a sampling of recipe 20261012's session" warning when that session's raw folder is not on the machine.
+- **`--montages-out`.** Fields are never stitched. `stitch.json` says `"fields": N`. A set of fields only is `done` with `n: 0` and an empty `layout.json`. `--stitch-only` does the same.
+- **`--acquisition-out`.** One entry per field from its mdoc (`mag`, `pixel_A`, defocus, dose, time, exposure), `n_pieces: 1`, `single_frame: true`.
+- **Result.** `fields`: the montage names that are SmartScope fields (`[]` for a montage conversion).
+- **Tests:** `jobs/tests/test_convert_smartscope.py` (stub: layouts, grid parsing, equal names, skips; with `CJ_PROCESSING_REPO`: a synthetic field through the real pipeline, md5-equal to the stopgap's render when the processing repo holds `smartscope_hm_tiles.py`).
+
 ### Conversion settings: `describe`, `preview`, `--params` (round 7 phase 2)
 The portal's conversion page runs these in a child process. Every command prints one JSON object on stdout (`--json`: on one line), exits 2 with `{"ok": false, "kind": "refused", "error", "warnings"}` on a refusal (bad arguments too) and exits 1 on a crash.
 ```powershell

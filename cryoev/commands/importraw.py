@@ -4,6 +4,10 @@ The portal pulls the files itself (rclone, read only on Box) into a raw upload s
 SHA-1, then converts them as any raw upload: the conversion, its session record (origin box + the folder) and the
 keep-days sweep of the raw copy are the upload's own. Nothing passes through this computer's folders.
 
+A SmartScope session (or grid, or raw/) folder is listed as its high-mag fields (*_0_hm.mrc + .mrc.mdoc, one tile each;
+box_import.smartscope_layout), pulled as <grid folder>__<file>; --include / --exclude match that name. The dry run
+counts fields per grid folder and what is left out by reason.
+
 Dry run (no portal needed): lists the folder with this machine's rclone and the Box config, and prints what would be
 pulled. --do: the portal API with a read + write token ($CRYOEV_URL, $CRYOEV_TOKEN; docs/API.md), the person's own.
 
@@ -57,6 +61,30 @@ def fields(a) -> dict:
     return f
 
 
+def print_smartscope(listed: dict, show=6) -> None:
+    """The dry run of a SmartScope folder: fields per grid folder, a few of the pulled names, and what is left out
+    counted by reason (a session leaves out hundreds of atlas / square / hole maps)."""
+    ss = listed["smartscope"]
+    n = sum(g["fields"] for g in ss["grids"])
+    print(f"\nSmartScope {ss['layout']} folder: {n} high-mag field(s) (*_0_hm.mrc + .mrc.mdoc, one tile each), "
+          f"{len(listed['files'])} file(s), {listed['total'] / 2 ** 30:.2f} GiB would be pulled:")
+    for g in ss["grids"]:
+        print(f"  {g['folder']:<40} {g['fields']:>4} field(s) {g['bytes'] / 2 ** 30:>8.2f} GiB")
+    if listed["files"]:
+        print("\npulled as <grid folder>__<file> (so equal names in two grids never collide), e.g.:")
+        for x in listed["files"][:show]:
+            print(f"  {x['name']:<60} <- {x['path']}")
+        if len(listed["files"]) > show:
+            print(f"  ... and {len(listed['files']) - show} more")
+    if listed["left"]:
+        why = {}
+        for x in listed["left"]:
+            why[x["why"]] = why.get(x["why"], 0) + 1
+        print(f"\nleft out ({len(listed['left'])}):")
+        for w, k in sorted(why.items(), key=lambda kv: -kv[1]):
+            print(f"  {k:>5}  {w}")
+
+
 def _box():
     from portal.predict_parts import box_import as BOX
     return BOX
@@ -80,13 +108,17 @@ def run(a) -> int:
         print(f"session: {a.session}   recipe: {a.recipe}   gpu: {'yes' if a.gpu else 'no'}")
         print("samples: " + (", ".join(f"grid {k[7:]} = {v}" for k, v in f.items() if k.startswith("sample_"))
                              or "(none)"))
-        print(f"\n{len(listed['files'])} file(s), {listed['total'] / 2 ** 30:.2f} GiB would be pulled:")
-        for x in listed["files"]:
-            print(f"  {x['name']:<40} {x['size'] / 2 ** 20:>9.1f} MB")
-        if listed["left"]:
-            print(f"\nleft out ({len(listed['left'])}):")
-            for x in listed["left"]:
-                print(f"  {x['name']:<40} {x['why']}")
+        ss = listed.get("smartscope")
+        if ss:
+            print_smartscope(listed)
+        else:
+            print(f"\n{len(listed['files'])} file(s), {listed['total'] / 2 ** 30:.2f} GiB would be pulled:")
+            for x in listed["files"]:
+                print(f"  {x['name']:<40} {x['size'] / 2 ** 20:>9.1f} MB")
+            if listed["left"]:
+                print(f"\nleft out ({len(listed['left'])}):")
+                for x in listed["left"]:
+                    print(f"  {x['name']:<40} {x['why']}")
         print("\nthen: the portal checks each file against Box SHA-1, converts it (a raw upload's conversion) and "
               "registers the session." if not a.no_create else "\nthen: pull only (--no-create).")
         return 0 if listed["files"] else 2

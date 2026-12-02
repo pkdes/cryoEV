@@ -97,7 +97,7 @@ set-production`, `cryoev roboflow ...`: exit 3, with a pointer here). The user r
 | `status [--share \\<gpu-desktop>\cj] [--json]` | read | services (`tools/services.py` status), desktop jobs (the monitor's `live.json` snapshot, or the queue itself via `jobs/sync.py` with `--share`), review packages with cards decided / total (`portal/titles.py`, counts only), open feedback |
 | `find <text> [--entity E] [--status S] [--json]` | read | registry ids containing the text (`registry.current`) |
 | `show <id> [--json]` | read | `registry/registry.py show`; `--json` = the current record only, the same JSON |
-| `import-raw --from "box:<folder>" --session YYYYMMDD [--include ...] [--exclude "*atlas*"] [--samples "1=label,..."] [--do]` | write | a raw session from Box into a conversion. Dry run: this machine's rclone lists the folder. `--do`: the portal API with a read + write token (`$CRYOEV_URL`, `$CRYOEV_TOKEN`); the portal pulls the files into a raw upload session, checks them against Box SHA-1, then converts and registers them as an upload (`source.origin = box`) |
+| `import-raw --from "box:<folder>" --session YYYYMMDD [--include ...] [--exclude "*atlas*"] [--samples "1=label,..."] [--do]` | write | a raw session from Box into a conversion. Dry run: this machine's rclone lists the folder. `--do`: the portal API with a read + write token (`$CRYOEV_URL`, `$CRYOEV_TOKEN`); the portal pulls the files into a raw upload session, checks them against Box SHA-1, then converts and registers them as an upload (`source.origin = box`). A SmartScope session, grid or `raw/` folder is listed as its high-mag fields (`*_0_hm.mrc` + `.mrc.mdoc`, one tile each), pulled as `<grid folder>__<file>`; the dry run counts fields per grid folder. |
 | `lineage <id> [--json]` | read | the Data page's lineage walk back to the imaging sessions (`portal/modules/data.py`) |
 | `review progress <package> [--json]` | read | counts only; refuses `_work_*` and `--decisions` while the package is not applied |
 | `feedback list [--json]` | read | `python -m portal.feedback_store list` |
@@ -119,7 +119,8 @@ Each recipe says what is recorded and where it shows. Details live in the linked
 ### Put data in: a new imaging session to a prediction set
 1. Tiles: the lab's processing workspace makes `3d. Tiles no scalebar ...` per session, or raw montages go through
    `python -m jobs.convert_raw --in <files> --out <new dir>` ([JOBS.md](JOBS.md), "Raw montages to tiles"). Writes a
-   new folder only.
+   new folder only. A SmartScope session folder goes in the same way: each high-mag field is one tile, labelled by
+   `--sample-key` or its grid folder's name (JOBS.md, "SmartScope sessions").
 2. The set, dry run then real:
    ```
    python -m cryoev predict new --from-dir "<tiles dir>" --manifest "<tiles dir>\MANIFEST.csv" --session YYYYMMDD --model v5_evnonev_y8m_20261029 --owner pujan --sample-label-from manifest:sample_label --nm-from-manifest --nm-confirmed-by pujan

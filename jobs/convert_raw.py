@@ -11,6 +11,18 @@ ALIASES apply: 20261027's `grid2-45krerun-1` is `grid2_104_45krerun_1`, as deliv
 standard flat layouts. Folders are searched one level deep; a sidecar no layout recognises is skipped there with a
 warning (whole-grid atlases, for one). A sidecar named directly is always converted, named from its stem if need be.
 
+SMARTSCOPE (TODO #116): a SmartScope session folder, a grid folder (<n>_<grid name>/), its raw/ folder, a flattened
+copy (grid<N>/) or the files themselves. Only high-mag fields are converted: *_0_hm.mrc + .mrc.mdoc, one frame, a
+sidecar that places no pieces (field_ref). Each field is ONE tile, never stitched: export_dataset renders it as a
+one-tile montage, the frame read by load_field (cryoem_core's load_tiles needs PieceCoordinates), everything after
+that (render_ref, INTER_AREA, PNG) the montage path's own -- md5-identical to the stopgap smartscope_hm_tiles.py.
+Atlas / square / hole maps, ctf.mrc, pkl, png are skipped and counted in one warning; a map named directly is skipped
+with a warning. Grid: "grid-N_" in the field name, else the grid folder's <n>_ (or grid<N>), else 0 (warning).
+Montage name: the field with its grid ("grid4_HEK293_noPLL_square212_hole17"), so equal field names in two grid
+folders never collide. Label: the sample key's, else the grid folder's name after <n>_. A portal Box pull flattens
+<grid folder>/raw/<file> to <grid folder>__<file> (box_import.flat_name); field_origin reads it back. Fields are
+never in --montages-out (stitch.json "fields": N); acquisition.json has one entry per field (single_frame).
+
 Output: <out>/*.png + <out>/MANIFEST.csv (output_name, ..., nm_per_px, ...), self-contained, so it can be a
 Predict source folder unchanged. <out> must be new or empty.
 
@@ -146,6 +158,13 @@ PARAM_RANGES = {"clip_lo_pct": ("contrast_lo_pct", 0.0, 5.0), "clip_hi_pct": ("c
                 "bandpass_nm": ("denoise_min_nm", 0.5, 10.0)}
 PARAM_KEYS = (*PARAM_RANGES, "denoise")
 PREVIEW_WORK = ".preview_work"
+# SmartScope (TODO #116): a high-mag field is one frame, <grid name>_square<S>_hole<H>_0_hm.mrc + .mrc.mdoc, in
+# <session>/<n>_<grid name>/raw/. Atlas, square and hole maps (and ctf.mrc, pkl, png) are not fields.
+FIELD_RE = re.compile(r"^(?P<field>.+)_0_hm\.mrc\.mdoc$", re.IGNORECASE)
+FLAT_SEP = "__"                      # a portal Box pull flattens <grid folder>/raw/<file> to <grid folder>__<file>
+GRID_DIR_RE = re.compile(r"^(?P<n>\d{1,3})_(?P<label>.+)$")            # SmartScope's grid folder: 6_HEK293_PLL
+GRID_N_DIR_RE = re.compile(r"^grid-?(?P<n>\d{1,3})$", re.IGNORECASE)   # a flattened copy: grid1/
+FIELD_GRID_RE = re.compile(r"^grid-(?P<n>\d{1,3})_", re.IGNORECASE)    # a field named grid-1_square320_hole28
 
 
 class ConvertError(Exception):
@@ -468,9 +487,132 @@ def _key(p: Path) -> str:
     return os.path.normcase(str(p.resolve()))
 
 
+# ---------------------------------------------------------------- SmartScope high-mag fields (TODO #116)
+def places_pieces(pieces) -> bool:
+    """A sidecar's pieces put a tile on a canvas, as cryoem_core.stitching.placed_pieces counts them: an idoc piece
+    names its TIFF, an mdoc piece carries PieceCoordinates. A SmartScope frame's one [ZValue = 0] does neither."""
+    return any(p.get("_file") or "PieceCoordinates" in p for p in pieces)
+
+
+def field_match(name: str):
+    """The FIELD_RE match of a sidecar name (a SmartScope high-mag field's .mrc.mdoc), else None."""
+    return FIELD_RE.match(name or "")
+
+
+def grid_folder(name: str):
+    """(grid number, label) of a SmartScope grid folder name: "<n>_<name>" -> (n, name); "grid<N>" / "grid-<N>" (a
+    flattened copy) -> (N, None); anything else -> (None, None). The number has 1-3 digits, so a dated folder
+    ("20250917_utcl") is not a grid folder."""
+    g = GRID_N_DIR_RE.match(name or "")
+    if g:
+        return int(g["n"]), None
+    g = GRID_DIR_RE.match(name or "")
+    if g:
+        return int(g["n"]), g["label"]
+    return None, None
+
+
+def field_origin(side: Path) -> dict:
+    """Where a SmartScope field sits -> {"field", "folder", "grid_field", "grid_folder", "label"}.
+    field: the sidecar name minus _0_hm.mrc.mdoc. folder: its grid folder, from the name when the portal flattened a
+    Box pull ("<grid folder>__<file>", box_import.flat_name), else the folder holding it (the one above when that is
+    raw/). grid_field: N of a "grid-N_" field name; grid_folder / label: from the folder (grid_folder)."""
+    field = field_match(side.name)["field"]
+    # the split after a grid folder; when "__" is in a grid name too, the one whose field starts with the folder's
+    # own name (SmartScope names a field <grid name>_square..., its folder <n>_<grid name>)
+    cuts = [i for i in range(len(field)) if field.startswith(FLAT_SEP, i)]
+    cuts = [i for i in cuts if field[i + len(FLAT_SEP):] and grid_folder(field[:i]) != (None, None)]
+    best = [i for i in cuts if field[i + len(FLAT_SEP):].startswith((grid_folder(field[:i])[1] or "\0") + "_")]
+    if cuts:
+        i = (best or cuts)[0]
+        folder, field = field[:i], field[i + len(FLAT_SEP):]
+    else:
+        d = side.parent
+        folder = (d.parent if d.name.lower() == "raw" else d).name
+    n_folder, label = grid_folder(folder)
+    f = FIELD_GRID_RE.match(field)
+    return {"field": field, "folder": folder, "grid_field": int(f["n"]) if f else None, "grid_folder": n_folder,
+            "label": label}
+
+
+def field_ref(side: Path, core):
+    """(MontageRef, warnings) for a SmartScope high-mag field, else (None, []). A field is a sidecar named
+    *_0_hm.mrc.mdoc that places no pieces (one frame; a montage with such a name stays a montage). Its grid: "grid-N_"
+    in the field name, else the grid folder's number (field_origin), else 0 with a warning. Its montage name (the
+    tiles' basename) carries the grid ("grid4_HEK293_noPLL_square212_hole17"; a "grid-N_" field keeps its own), so
+    equal field names in two grid folders never collide. The ref is marked single_frame (one tile, no stitching)
+    and carries field_label (the grid folder's label, or None)."""
+    if not field_match(side.name):
+        return None, []
+    if places_pieces(core.metadata.parse_metadata(side)[1]):
+        return None, []
+    o = field_origin(side)
+    warnings = []
+    grid = o["grid_field"] if o["grid_field"] is not None else o["grid_folder"]
+    if o["grid_field"] is not None and o["grid_folder"] is not None and o["grid_field"] != o["grid_folder"]:
+        warnings.append(f"{side.name}: the field name says grid {o['grid_field']}, its folder {o['folder']} says "
+                        f"grid {o['grid_folder']}; grid {o['grid_field']} is used")
+    if grid is None:
+        grid = 0
+        warnings.append(f"{side.name}: no grid number (not in a <n>_<name> or grid<N> folder, no grid-N_ in the "
+                        f"name); grid 0")
+    base = o["field"] if o["grid_field"] is not None else f"grid{grid}_{o['field']}"
+    base = re.sub(r"[^A-Za-z0-9_.-]+", "_", base).strip("_.") or f"grid{grid}_field"
+    m = core.discovery.MontageRef(grid, 0, side, base)
+    m.single_frame, m.field_label, m.placement = True, o["label"], "direct"
+    return m, warnings
+
+
+def is_field(m) -> bool:
+    return bool(getattr(m, "single_frame", False))
+
+
+def field_frame(m) -> Path:
+    """A field's MRC: its sidecar's own pair (<name>.mrc beside <name>.mrc.mdoc). Never the sidecar's ImageFile: a
+    portal Box pull renames the pair (box_import.flat_name), and ImageFile still names the unprefixed file."""
+    return m.idoc_path.with_name(m.idoc_path.name[: -len(".mdoc")])
+
+
+def smartscope_dirs(folder: Path) -> list:
+    """The folders below `folder` where SmartScope keeps (or a copy flattens) its high-mag fields: <folder>/raw/ (a
+    grid folder), <folder>/<sub>/ and <folder>/<sub>/raw/ (a session: <n>_<name>/raw/, or grid<N>/ of a flattened
+    copy). `folder` itself is the caller's one-level scan. Sorted, existing, each once."""
+    out = {}
+    try:
+        subs = sorted(x for x in folder.iterdir() if x.is_dir())
+    except OSError:
+        subs = []
+    for d in [folder / "raw", *subs, *(s / "raw" for s in subs)]:
+        if d.is_dir():
+            out.setdefault(_key(d), d)
+    return [out[k] for k in sorted(out)]
+
+
+def _files_in(d: Path) -> list:
+    try:
+        return sorted(x for x in d.iterdir() if x.is_file())
+    except OSError:
+        return []
+
+
+def _not_fields_note(paths) -> str:
+    """One warning for the files of a SmartScope folder that are not fields: counts by kind + a few names."""
+    kinds = {}
+    for p in paths:
+        n = p.name.lower()
+        k = ".mrc.mdoc" if n.endswith(".mrc.mdoc") else (p.suffix.lower() or p.name)
+        kinds[k] = kinds.get(k, 0) + 1
+    ex = ", ".join(p.name for p in list(paths)[:4])
+    return (f"SmartScope: skipped {len(paths)} file(s) that are not high-mag fields (*_0_hm.mrc): atlas, square "
+            f"and hole maps, ctf, metadata ({', '.join(f'{v} {k}' for k, v in sorted(kinds.items()))}; e.g. {ex})")
+
+
 def find_montages(inputs, core, recipe_layout=None):
     """(montages, warnings): layout names where a layout knows the sidecar, else a name from the file stem (with a
-    warning). Folder inputs take only what a layout recognises."""
+    warning). Folder inputs take only what a layout recognises. SmartScope high-mag fields (field_ref) come first, in
+    a folder, in its SmartScope sub-folders (smartscope_dirs), or named; their other files are skipped and counted
+    in one warning. A named .mrc.mdoc that places no pieces and is not a field (a SmartScope atlas, square or hole
+    map, a single shot) is skipped with a warning: the montage path would load no tiles from it."""
     warnings, chosen, named = [], {}, []
     cache = {}
 
@@ -484,25 +626,58 @@ def find_montages(inputs, core, recipe_layout=None):
                 return m
         return None
 
+    def take_field(side) -> bool:
+        m, w = field_ref(side, core)
+        if m is None:
+            return False
+        warnings.extend(w)
+        chosen.setdefault(_key(side), m)
+        return True
+
     for raw in inputs:
         p = Path(raw)
         if p.is_dir():
+            unknown, n_fields = [], 0
             for side in sorted(list(p.glob("*.mdoc")) + list(p.glob("*.idoc"))):
+                if take_field(side):
+                    n_fields += 1
+                    continue
                 m = from_layouts(side)
                 if m is None:
-                    warnings.append(f"skipped {side.name}: not a montage of a known layout (atlas?); "
-                                    f"name the file to convert it anyway")
+                    unknown.append(side)
                 else:
                     chosen.setdefault(_key(side), m)
+            others = []                          # SmartScope's own layout: fields one or two folders down
+            for d in smartscope_dirs(p):
+                for f in _files_in(d):
+                    if field_match(f.name) and take_field(f):
+                        n_fields += 1
+                    else:
+                        others.append(f)
+            if n_fields:                         # a SmartScope folder: what is not a field is counted, once
+                fields = {_key(field_frame(m)) for m in chosen.values() if is_field(m)}
+                rest = [f for f in [*unknown, *(f for f in _files_in(p) if not f.name.lower().endswith(
+                    (".mdoc", ".idoc", ".csv"))), *others] if _key(f) not in chosen and _key(f) not in fields]
+                if rest:
+                    warnings.append(_not_fields_note(rest))
+            else:
+                for side in unknown:
+                    warnings.append(f"skipped {side.name}: not a montage of a known layout (atlas?); "
+                                    f"name the file to convert it anyway")
         elif p.is_file():
             named.append(_sidecar_for(p, core))
         else:
             raise ConvertError(f"input not found: {p}")
 
     for side in named:
-        if _key(side) in chosen:
+        if _key(side) in chosen or take_field(side):
             continue
         m = from_layouts(side)
+        if m is None and _is_mrc_sidecar(side) and \
+                not places_pieces(core.metadata.parse_metadata(side)[1]):
+            warnings.append(f"skipped {side.name}: one frame, not a montage (no PieceCoordinates), and not a "
+                            f"SmartScope high-mag field (*_0_hm.mrc)")
+            continue
         if m is None:
             stem = side.name[: -len(".mdoc")] if side.name.lower().endswith(".mdoc") else side.stem
             stem = stem[: -len(".mrc")] if stem.lower().endswith(".mrc") else stem
@@ -568,6 +743,8 @@ def check_montage(m, core):
     if ps is None:
         raise ConvertError(f"{m.idoc_path.name}: no finite, positive PixelSpacing in the sidecar header; "
                            f"nm/px is never defaulted")
+    if is_field(m):
+        return ps, *check_field(m)
     gp, pieces = core.metadata.parse_metadata(m.idoc_path)
     if not pieces:
         raise ConvertError(f"{m.idoc_path.name}: the sidecar lists no tiles")
@@ -600,6 +777,85 @@ def check_montage(m, core):
     # depend on it; the pixels do not.
     m.placement = m.placement or ("yflip" if tiff else "direct")
     return ps, w * h * max(n, 1) * BYTES_PER_MONTAGE_PX, warnings
+
+
+def check_field(m) -> tuple:
+    """(estimated peak bytes, warnings) for a SmartScope field, or ConvertError: its MRC (field_frame) must be beside
+    the sidecar and hold exactly one frame (read from the MRC header only)."""
+    mrc = field_frame(m)
+    if not mrc.is_file():
+        raise ConvertError(f"{m.idoc_path.name}: no {mrc.name} beside it")
+    try:
+        import mrcfile
+        with mrcfile.open(str(mrc), mode="r", header_only=True, permissive=True) as f:
+            nx, ny, nz = int(f.header.nx), int(f.header.ny), int(f.header.nz)
+    except Exception as e:
+        raise ConvertError(f"{mrc.name}: MRC header unreadable ({type(e).__name__})") from e
+    if nz != 1 or nx < 1 or ny < 1:
+        raise ConvertError(f"{mrc.name}: {nz} frame(s) of {nx}x{ny}; a SmartScope high-mag field is one frame")
+    return nx * ny * BYTES_PER_MONTAGE_PX, []
+
+
+def load_field(m, dtype=None, placement=None):
+    """load_tiles for a SmartScope field: (global_params, [the one tile], params), the shape
+    cryoem_core.stitching.load_tiles returns, so export_detector_tiles.render_ref renders it unchanged. The frame is
+    read as _load_mrc_pieces reads a slice (mrcfile.mmap, np.asarray at the recipe's dtype; an (1, h, w) stack is
+    its one frame) -- the processing repo's stopgap smartscope_hm_tiles.py reads it the same way, and convert_raw's
+    tiles are md5-checked against its. ps and mag come from the sidecar by get_tile_grid_params, as for a montage.
+    placement is unused (one tile at 0, 0)."""
+    import mrcfile
+    import numpy as np
+    from cryoem_core import metadata
+    gp, pieces = metadata.parse_metadata(m.idoc_path)
+    ps, mag = metadata.get_tile_grid_params(gp, pieces)[:2]
+    with mrcfile.mmap(str(field_frame(m)), mode="r", permissive=True) as f:
+        data = np.asarray(f.data, dtype=dtype if dtype is not None else np.float64)
+    if data.ndim == 3:
+        if data.shape[0] != 1:
+            raise SystemExit(f"{m.basename}: {data.shape[0]} frames; a SmartScope field is one frame")
+        data = data[0]
+    h, w = data.shape
+    return gp, [{"idx": 0, "row": 0, "col": 0, "x": 0, "y": 0, "data": data}], (ps, mag, w, h, w, h, w, h)
+
+
+@contextlib.contextmanager
+def _fields_loaded(edt, montages):
+    """export_detector_tiles' load_tiles, with SmartScope fields (is_field) read by load_field; montages go to the
+    repo's own load_tiles untouched. Nothing is swapped when there is no field."""
+    if not any(is_field(m) for m in montages):
+        yield
+        return
+    if not callable(getattr(edt, "load_tiles", None)):
+        raise ConvertError("SmartScope fields: this processing repo's export_detector_tiles has no load_tiles to "
+                           "read them through")
+    orig = edt.load_tiles
+
+    def load(m, *a, **kw):
+        return load_field(m, *a, **kw) if is_field(m) else orig(m, *a, **kw)
+    edt.load_tiles = load
+    try:
+        yield
+    finally:
+        edt.load_tiles = orig
+
+
+def field_labels(montages) -> dict:
+    """{grid: label} from the fields' grid folders (field_label), the first one per grid."""
+    out = {}
+    for m in montages:
+        if is_field(m) and getattr(m, "field_label", None):
+            out.setdefault(int(m.grid), m.field_label)
+    return out
+
+
+def write_labels(path: Path, labels: dict):
+    """{grid: label} -> a sample key (#,Label) as cryoem_core.metadata.load_sample_key reads it (its default text
+    encoding: load_sample_key opens it without one)."""
+    with open(path, "w", newline="", errors="replace") as fh:
+        w = csv.writer(fh)
+        w.writerow(["#", "Label"])
+        for g in sorted(labels):
+            w.writerow([g, labels[g]])
 
 
 def available_ram():
@@ -725,7 +981,20 @@ def _convert(inputs, out_dir, recipe, sample_key, gpu, processing_repo_dir, tee,
                             f"{'MRC' if rec_mrc else 'idoc + TIFF'} montages, this one is not")
     if not ref:
         warnings.append(f"recipe {recipe_name}: its session's sampling is unknown here; A/px not compared")
-    if sample_key is None:
+    # SmartScope: a grid folder's name is its fields' label for a grid the sample key does not name (or no key)
+    labels = field_labels(montages)
+    if sample_key is not None and labels:
+        with contextlib.redirect_stdout(tee):
+            keyed = core.metadata.load_sample_key(Path(sample_key))
+        labels = {g: v for g, v in labels.items() if g not in keyed}
+        if labels:
+            warnings.append(f"the sample key names no grid {', '.join(map(str, sorted(labels)))}: its SmartScope "
+                            f"fields are labelled with their grid folder's name")
+            labels = {**keyed, **labels}
+    if sample_key is None and labels:
+        warnings.append("no sample key: a SmartScope field's sample_label is its grid folder's name (<n>_<name>), "
+                        "else 'Grid <n>' (pass --sample-key for the session's labels)")
+    elif sample_key is None:
         warnings.append("no sample key: sample_label is 'Grid <n>' (pass --sample-key for the session's labels)")
 
     free = available_ram()
@@ -749,12 +1018,18 @@ def _convert(inputs, out_dir, recipe, sample_key, gpu, processing_repo_dir, tee,
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
         work.mkdir()
-        if sample_key is not None:
+        if labels:                               # SmartScope folder labels (+ the key's own, when given)
+            write_labels(work / "sample_key.csv", labels)
+        elif sample_key is not None:
             shutil.copyfile(sample_key, work / "sample_key.csv")
         args = argparse.Namespace(out=str(work / "native"), grids=None, limit=0, gpu=gpu)
         small = work / (edt.SMALL_DIR % ("%.1f" % target))
-        with contextlib.redirect_stdout(tee):
+        n_fields = sum(1 for m in montages if is_field(m))
+        with contextlib.redirect_stdout(tee), _fields_loaded(edt, montages):
             print(f"convert_raw: {len(montages)} montage(s), recipe {recipe_name}, via {ENTRY_POINT}")
+            if n_fields:
+                print(f"convert_raw: {n_fields} of them SmartScope high-mag field(s): one frame each, read by "
+                      f"convert_raw.load_field, then the same render_ref / INTER_AREA / PNG as a montage tile")
             if params:
                 print(f"convert_raw: --params {json.dumps(params)} -> {json.dumps(effective)}")
             try:
@@ -789,8 +1064,9 @@ def _convert(inputs, out_dir, recipe, sample_key, gpu, processing_repo_dir, tee,
     # The tiles are final. Separate passes from here on: a failure is a warning, never a failed conversion.
     stitch = None
     if montages_out is not None:
-        stitch, w = stitch_pass(core, cfg, montages, rows, Path(montages_out), out_dir, tee, need=stitch_need(peak),
-                                processing=processing_info(repo, recipe_name))
+        stitch, w = stitch_pass(core, cfg, [m for m in montages if not is_field(m)], rows, Path(montages_out),
+                                out_dir, tee, need=stitch_need(peak), processing=processing_info(repo, recipe_name),
+                                fields=[m.basename for m in montages if is_field(m)])
         warnings += w
     acq_written = False
     if acquisition_out is not None:
@@ -810,6 +1086,7 @@ def _convert(inputs, out_dir, recipe, sample_key, gpu, processing_repo_dir, tee,
     return {"out_dir": str(out_dir), "recipe": recipe_name, "recipe_defaulted": defaulted,
             "entry_point": ENTRY_POINT, "compute": "GPU" if device.startswith("GPU") else "CPU", "device": device,
             "montages": [m.basename for m in montages], "a_px": {m.basename: a_px[m.basename] for m in montages},
+            "fields": [m.basename for m in montages if is_field(m)],
             "n_tiles": len(tiles), "tiles": tiles,
             "nm_per_px": sorted({t["nm_per_px"] for t in tiles}), "warnings": warnings,
             "stitch": stitch, "acquisition": acq_written, "processing": processing_info(repo, recipe_name),
@@ -966,13 +1243,14 @@ def stitch_dirs(dest: Path) -> tuple:
     return dest.parent / f".{dest.name}{STITCH_WORK}", dest.parent / f".{dest.name}_old"
 
 
-def stitch_pass(core, cfg, montages, rows, dest: Path, tiles_dir: Path, log, need=None, processing=None):
+def stitch_pass(core, cfg, montages, rows, dest: Path, tiles_dir: Path, log, need=None, processing=None, fields=()):
     """Every montage's composite + layout.json + stitch.json into `dest`, built in .<dest>.stitch_work beside it and
     swapped in by rename (dest -> .<dest>_old, work -> dest, the old one removed). Never raises: -> (stitch doc,
     warnings). A montage whose estimated peak memory exceeds the RAM free now is not attempted (a failed montage);
     the others still are. A good set is never destroyed: when this pass has any failure and dest already holds a
     finished set (stitch.json done), dest is left untouched and the failure is only returned (doc kept_previous).
-    A swap cut short (dest missing, .<dest>_old there) is renamed back first."""
+    A swap cut short (dest missing, .<dest>_old there) is renamed back first. fields: SmartScope fields (single
+    frames), never stitched: counted in stitch.json "fields" (a set of fields only is done with no composite)."""
     warns, t_start = [], time.time()
     work, old = stitch_dirs(dest)
     try:
@@ -988,11 +1266,16 @@ def stitch_pass(core, cfg, montages, rows, dest: Path, tiles_dir: Path, log, nee
             by_m.setdefault(r.get("montage"), []).append(r)
         entries, failed = [], []
         with contextlib.redirect_stdout(log):
-            print(f"stitch: {len(montages)} montage(s) -> {dest.name}/ (composite as run_convert: "
-                  f"{composite_variant(cfg)} variant, clip levels from the clean pass, "
-                  f"<= {min(cfg.max_long_edge, MONTAGE_MAX_EDGE)} px, JPEG q{cfg.jpeg_quality}, scalebar)", flush=True)
+            if montages or not fields:           # (a set of SmartScope fields only: nothing to describe)
+                print(f"stitch: {len(montages)} montage(s) -> {dest.name}/ (composite as run_convert: "
+                      f"{composite_variant(cfg)} variant, clip levels from the clean pass, "
+                      f"<= {min(cfg.max_long_edge, MONTAGE_MAX_EDGE)} px, JPEG q{cfg.jpeg_quality}, scalebar)",
+                      flush=True)
             if available_ram() is None:
                 print("stitch: free RAM unreadable (psutil missing?): the memory guard is off", flush=True)
+            if fields:
+                print(f"stitch: {len(fields)} SmartScope field(s) not stitched (one frame each: no composite)",
+                      flush=True)
             for i, m in enumerate(montages, 1):
                 t0 = time.time()
                 try:
@@ -1009,6 +1292,8 @@ def stitch_pass(core, cfg, montages, rows, dest: Path, tiles_dir: Path, log, nee
                     print(f"stitch [{i}/{len(montages)}] {m.basename}: FAILED {type(ex).__name__}: {ex}", flush=True)
         doc = {"state": "failed" if failed else "done", "error": "; ".join(failed)[:4000] or None,
                "n": len(entries), "t": _now(), "processing": processing}
+        if fields:
+            doc["fields"] = len(fields)
         if failed and _stitch_done(dest):
             shutil.rmtree(work, ignore_errors=True)
             doc["kept_previous"] = True          # the finished set in dest stays exactly as it was
@@ -1084,7 +1369,10 @@ def montage_acquisition(imp, core, m) -> tuple:
     entry = {"montage": m.basename, "mag": (s.get("mag") or [None])[0], "pixel_A": (s.get("px") or [None])[0],
              "defocus_um": _median(s.get("defocus") or []),
              "dose": _median([d for d in s.get("dose") or [] if d > 0]), "acquired": s.get("first"),
-             "exposure_s": _median(exposure), "n_pieces": len(core.stitching.placed_pieces(pieces))}
+             "exposure_s": _median(exposure),
+             "n_pieces": 1 if is_field(m) else len(core.stitching.placed_pieces(pieces))}
+    if is_field(m):                              # a SmartScope field: one frame, placed nowhere
+        entry["single_frame"] = True
     return entry, (m.idoc_path.name, s)
 
 
@@ -1174,8 +1462,9 @@ def _stitch_only(conv, processing_repo_dir, tee, warnings):
         if diff:
             warnings.append("the processing repo changed since the tiles were made (" + ", ".join(
                 f"{k} {before.get(k)} -> {info.get(k)}" for k in diff) + "): the montages may not match them")
-    stitch, w = stitch_pass(core, cfg, montages, rows, conv / CONV_MONTAGES, tiles, tee, need=stitch_need(peak),
-                            processing=info)
+    stitch, w = stitch_pass(core, cfg, [m for m in montages if not is_field(m)], rows, conv / CONV_MONTAGES, tiles,
+                            tee, need=stitch_need(peak), processing=info,
+                            fields=[m.basename for m in montages if is_field(m)])
     warnings += w
     acq, w = acquisition_pass(core, found, montages, conv / ACQ_JSON)
     warnings += w
@@ -1373,7 +1662,7 @@ def render_tile(edt, cfg, mont, source_file, work: Path, sample_key, gpu, log) -
         shutil.copyfile(sample_key, work / "sample_key.csv")
     args = argparse.Namespace(out=str(work / "native"), grids=None, limit=0, gpu=gpu)
     small = work / (edt.SMALL_DIR % ("%.1f" % float(edt.TARGET_A_PX)))
-    with contextlib.redirect_stdout(log), _only_tile(edt, mont, source_file):
+    with contextlib.redirect_stdout(log), _fields_loaded(edt, [mont]), _only_tile(edt, mont, source_file):
         try:
             rc = edt.export_dataset(args, cfg)
         except SystemExit as e:
@@ -1562,7 +1851,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--in", dest="inputs", nargs="+", type=Path,
-                    help=".mrc / .mrc.mdoc / .idoc / .tif files, or folders of them")
+                    help=".mrc / .mrc.mdoc / .idoc / .tif files, or folders of them (a SmartScope "
+                                                      "session / grid / raw folder: its *_0_hm fields)")
     ap.add_argument("--out", type=Path, help="new or empty folder for tiles + MANIFEST.csv")
     ap.add_argument("--recipe", default="default", help="default (= 20261012) or a session name with a "
                                                          "datasets/process_<name>.py in the processing repo")
