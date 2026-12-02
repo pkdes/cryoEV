@@ -23,6 +23,7 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
+from unittest import mock
 from pathlib import Path
 
 REG = Path(__file__).resolve().parents[1]
@@ -132,7 +133,8 @@ class PlantedSplitCsv(unittest.TestCase):
         imp = importers.Importer(self.root, laptop=self.laptop, cache=self.cache, processing=None).scan()
         self.assertEqual(dict(imp.write()), {"dataset": 1})               # the flag only (round 19), no list file
         after = registry.current("dataset", self.root)
-        self.assertEqual(after[V5DS].pop(importers.FOLDER_GAP), importers.GAP_DATASET)
+        self.assertEqual(after[V5DS].pop(importers.FOLDER_GAP), importers.folder_gap_text(
+            "dataset source", ["no split file and no COCO for its image list"]))
         strip = lambda recs: {i: {k: v for k, v in r.items() if k not in importers.META} for i, r in recs.items()}  # noqa: E731
         self.assertEqual(strip(after), strip(before))                     # every other field as it was
         self.assertEqual(lf.read_bytes(), list_bytes)
@@ -146,6 +148,47 @@ class PlantedSplitCsv(unittest.TestCase):
         self.assertIsNone(fresh["counts_trained"])
         self.assertIn("image_list_gap", fresh)
         self.assertEqual(fresh["classes"], [])
+
+    def test_split_file_removed_coco_kept_keeps_record(self):
+        """QC round 19 (partial loss): split_assignment.csv gone, the export's COCO still here. Membership would fall
+        back to the COCO split folders, DROPPED rows included ({2,1,2} -> {4,1,2}) and the list would be rewritten
+        (d7186f0 did that). Now the dataset (and the export) are kept whole with folder_gap, the list untouched.
+        Control: with kept_export switched off the dataset's own split-file rule still keeps it."""
+        exp = self.cache / "training images" / V5S1
+        for split, names in (("train", "abef"), ("valid", "c"), ("test", "dg")):
+            (exp / split).mkdir()
+            (exp / split / "_annotations.coco.json").write_text(json.dumps(
+                {"images": [{"id": i, "file_name": f"{n}_png.rf.{i}.jpg"} for i, n in enumerate(names)],
+                 "annotations": [], "categories": [{"id": 0, "name": "ev", "supercategory": "evs"}]}),
+                encoding="utf-8")
+        importers.run(self.root, laptop=self.laptop, cache=self.cache, processing=None)
+        before = registry.current("dataset", self.root)[V5DS]
+        self.assertEqual(before["counts_trained"], self.EXPECTED)
+        self.assertTrue(before["image_list"]["method"].startswith(importers.SPLIT_FILE_METHOD))
+        lf = self.root / before["image_list"]["file"]
+        list_bytes = lf.read_bytes()
+        self.csv.unlink()
+        imp = importers.Importer(self.root, laptop=self.laptop, cache=self.cache, processing=None).scan()
+        imp.write(dry_run=True)
+        self.assertEqual(imp.field_diff()[:2], ([], []))                   # d7186f0: counts_trained etc. changed
+        self.assertNotIn(before["image_list"]["file"], imp.lists)             # ... and the list rewritten
+        for kept_export_on in (True, False):
+            with self.subTest(kept_export=kept_export_on):
+                patch = (contextlib.nullcontext() if kept_export_on else
+                         mock.patch.object(importers.Importer, "kept_export", lambda self, eid, rec: None))
+                with patch:
+                    imp = importers.Importer(self.root, laptop=self.laptop, cache=self.cache, processing=None).scan()
+                self.assertEqual(V5S1 in imp.kept_exports, kept_export_on)
+                ds = next(r for e, r in imp.out if e == "dataset" and r["id"] == V5DS)
+                self.assertIn("split file missing", ds[importers.FOLDER_GAP])
+                self.assertEqual({k: v for k, v in ds.items() if k not in (importers.FOLDER_GAP, *importers.META)},
+                                 {k: v for k, v in before.items() if k not in importers.META})
+                self.assertNotIn(before["image_list"]["file"], imp.lists)
+        imp = importers.Importer(self.root, laptop=self.laptop, cache=self.cache, processing=None).scan()
+        imp.write()
+        self.assertEqual(imp.field_diff()[:2], ([], []))
+        self.assertEqual(lf.read_bytes(), list_bytes)
+        self.assertEqual(registry.current("dataset", self.root)[V5DS]["counts_trained"], self.EXPECTED)
 
 
 @unittest.skipUnless(REAL_CSV and REAL_CSV.exists(), "real v5 S1 split_assignment.csv not found")

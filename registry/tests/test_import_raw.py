@@ -397,20 +397,24 @@ class RawGone(unittest.TestCase):
 EXPORT, EXPORT_PARENT = "roboflow - 20990101 synth v1", "roboflow - 20990101 synth v0"
 
 
-def build_export(cache, coco=True, extras=True):
+def build_export(cache, coco=True, extras=True, splits=("train", "valid"), report=True, split_csv=True):
     """A training export in <cache>/training images: COCO train / valid (2 + 1 images; tile_a_png is a registered
-    legacy image, e1/e2 are not), SPLIT_REPORT.md (derived_from) and split_assignment.csv (split_file)."""
+    legacy image, e1/e2 are not), SPLIT_REPORT.md (derived_from) and split_assignment.csv (split_file). coco / extras
+    False leave all COCO / both extra files out; splits, report, split_csv leave out single parts."""
     d = cache / "training images" / EXPORT
     d.mkdir(parents=True, exist_ok=True)
     if coco:
         for split, names in (("train", ["e1_png.rf.0a.jpg", "tile_a_png.rf.0b.jpg"]), ("valid", ["e2_png.rf.0c.jpg"])):
+            if split not in splits:
+                continue
             w(d / split / "_annotations.coco.json", json.dumps(
                 {"images": [{"id": i, "file_name": n} for i, n in enumerate(names)],
                  "annotations": [{"id": 0, "image_id": 0, "category_id": 1}],
                  "categories": [{"id": 0, "name": "evs", "supercategory": "none"},
                                 {"id": 1, "name": "ev", "supercategory": "evs"}]}))
-    if extras:
+    if extras and report:
         w(d / "SPLIT_REPORT.md", f"# split\nSource: `{EXPORT_PARENT}`\n")
+    if extras and split_csv:
         w(d / "split_assignment.csv", "image,batch,split\ne1.png,20990101-2 x,train\ntile_a.png,20990101 x,train\n"
                                       "e2.png,20990101-2 x,valid\n")
     return d
@@ -555,28 +559,70 @@ class FolderGone(unittest.TestCase):
             imp, _ = self.dry()
         self.assertIn("image: existing key arrives with a different session", imp.refused)
 
-    def test_export_folder_emptied_kept_whole_then_back(self):
-        for what, (coco, extras) in (("emptied", (False, False)), ("COCO files missing", (False, True))):
+    def export_kept_then_back(self, parts, reason):
+        """Export folder rebuilt with only `parts` (build_export kwargs): its line kept whole + folder_gap naming
+        `reason`, no list rewritten, 0 removed / changed; rebuilt whole: identical to the first import."""
+        self.empty_export()
+        build_export(self.cache, **parts)
+        list_path = self.root / self.list_rel
+        mtime = list_path.stat().st_mtime_ns
+        imp, appended = self.dry()
+        self.assertEqual(imp.field_diff()[:2], ([], []))
+        self.assertEqual(dict(appended), {"roboflow_export": 1})               # the flag; no list file
+        self.assertNotIn(self.list_rel, imp.lists)
+        self.run_import()
+        e = registry.current("roboflow_export", self.root)[EXPORT]
+        self.assertEqual(e.pop(importers.FOLDER_GAP), importers.folder_gap_text("export folder", [reason]))
+        self.assertEqual(strip_meta({"x": e}), strip_meta({"x": self.first[EXPORT]}))
+        self.assertEqual((self.files_now(), list_path.stat().st_mtime_ns), (self.first_files, mtime))
+        self.assertEqual(sum(self.run_import()["appended"].values()), 0)
+        self.empty_export()
+        build_export(self.cache)                                               # back
+        self.run_import()
+        self.assertEqual(strip_meta(registry.current(root=self.root)), strip_meta(self.first))
+        self.assertEqual(self.files_now(), self.first_files)
+
+    def test_export_partial_loss_kept_whole_then_back(self):
+        """QC round 19: one split's COCO gone (train kept) / the split file gone (COCO kept). d7186f0 rebuilt the
+        record from what was left: counts / list / not_listed changed, the list tsv rewritten 3 -> 2 rows."""
+        for what, parts, reason in (
+                ("valid COCO missing", {"splits": ("train",)}, "COCO missing for split valid"),
+                ("split file missing", {"split_csv": False}, "split_assignment.csv missing"),
+                ("SPLIT_REPORT missing", {"report": False}, "SPLIT_REPORT.md missing (derived_from)")):
             with self.subTest(what):
-                self.empty_export()
-                build_export(self.cache, coco=coco, extras=extras)
-                list_path = self.root / self.list_rel
-                mtime = list_path.stat().st_mtime_ns
-                imp, appended = self.dry()
-                self.assertEqual(imp.field_diff()[:2], ([], []))
-                self.assertEqual(dict(appended), {"roboflow_export": 1})       # the flag; no list file
-                self.assertNotIn(self.list_rel, imp.lists)
-                self.run_import()
-                e = registry.current("roboflow_export", self.root)[EXPORT]
-                self.assertEqual(e.pop(importers.FOLDER_GAP), importers.GAP_EXPORT)
-                self.assertEqual(strip_meta({"x": e}), strip_meta({"x": self.first[EXPORT]}))
-                self.assertEqual((self.files_now(), list_path.stat().st_mtime_ns), (self.first_files, mtime))
-                self.assertEqual(sum(self.run_import()["appended"].values()), 0)
-                self.empty_export()
-                build_export(self.cache)                                       # back
-                self.run_import()
-                self.assertEqual(strip_meta(registry.current(root=self.root)), strip_meta(self.first))
-                self.assertEqual(self.files_now(), self.first_files)
+                self.export_kept_then_back(parts, reason)
+
+    def test_control_registered_images_change_not_listed_not_a_loss(self):
+        """Every split's COCO here: not_listed / counts_listed follow the registry (an image registered later), they
+        are no reason to keep the old record."""
+        registry.append({"schema": "image/1", "id": "e1_png", "session": None, "grid": None}, self.root)
+        imp, appended = self.dry()
+        self.assertNotIn(EXPORT, imp.kept_exports)
+        e = imp.replaced[EXPORT][1]
+        self.assertEqual((e["not_listed"], e["counts_listed"]), ({"not_in_registry": 1}, {"train": 2}))
+        self.assertNotIn(importers.FOLDER_GAP, e)
+
+    def test_kept_export_reason_says_what_was_lost(self):
+        """A placeholder (no COCO ever) whose tracking/v2 list went `unread`: kept, and the reason says tracking, not
+        'no COCO' (QC round 19)."""
+        imp = importers.Importer(self.root, parser=CountingParser(), **self.kw)
+        old = {"schema": "roboflow_export/1", "id": "roboflow - ph", "path": "p", "counts": {}, "classes": [],
+               "image_list": {"file": "lists/exports/ph.tsv", "sha256": "0" * 64, "method": "tracking/v2 x", "n": 1}}
+        imp._cur_exports = {"roboflow - ph": old}
+        new = {"id": "roboflow - ph", "path": "p", "counts": {}, "classes": [], "image_list": None,
+               "image_list_gap": "unread"}
+        kept = imp.kept_export("roboflow - ph", new)
+        self.assertEqual(kept[importers.FOLDER_GAP],
+                         importers.folder_gap_text("export folder", ["tracking/v2 no longer lists its images"]))
+        self.assertIsNone(imp.kept_export("roboflow - ph", dict(old)))          # control: nothing lost -> None
+
+    def test_export_folder_emptied_kept_whole_then_back(self):
+        for what, (coco, extras), reason in (
+                ("emptied", (False, False), "COCO missing for split train, valid; SPLIT_REPORT.md missing "
+                                            "(derived_from); split_assignment.csv missing"),
+                ("COCO files missing", (False, True), "COCO missing for split train, valid")):
+            with self.subTest(what):
+                self.export_kept_then_back({"coco": coco, "extras": extras}, reason)
 
     def test_control_without_kept_export_fields_are_lost(self):
         self.empty_export()
@@ -618,6 +664,47 @@ class FolderGone(unittest.TestCase):
         self.assertEqual(appended["(image list files)"], 1)
         self.run_import()
         self.assertEqual(self.files_now(), self.first_files)
+
+    def tracking(self, dup):
+        w(self.lap / "tracking" / "v2" / "prelipo_tracking.csv",
+          f"stem,session_date,grid_id,grid,duplicate_of\ntile_a_png,,,,{dup}\n")
+
+    def test_image_carry_only_manifest_fields(self):
+        """QC round 19: tracking clears duplicate_of while the folder is away. Only the MANIFEST's fields (session,
+        grid, basis, slot) are carried, so the removal shows now (a real change) and the restore has no blocking
+        removal. d7186f0 kept the stale duplicate_of and blocked the restore."""
+        self.tracking("tile_b_png")
+        self.run_import()
+        self.assertEqual(registry.current("image", self.root)["tile_a_png"]["duplicate_of"], "tile_b_png")
+        self.move_off("20990101")
+        self.tracking("")
+        imp, _ = self.dry()
+        removed, _, _ = imp.field_diff()
+        self.assertIn(("image", "tile_a_png", "duplicate_of"), [(e, i, k) for e, i, k, _, _ in removed])
+        self.run_import(), self.run_import()                                   # the user accepts the real change
+        im = registry.current("image", self.root)["tile_a_png"]
+        self.assertNotIn("duplicate_of", im)
+        self.assertEqual((im["session"], im["grid"], im[importers.FOLDER_GAP]), ("20990101", "9901",
+                                                                                 importers.GAP_IMAGE))
+        self.move_back("20990101")
+        imp, _ = self.dry()
+        removed, _, blocking = imp.field_diff()
+        self.assertEqual((blocking, [k for _, i, k, _, _ in removed if i == "tile_a_png"]),
+                         ([], [importers.FOLDER_GAP]))
+
+    def test_no_processing_root_carries_nothing(self):
+        """QC round 19: processing=None (no root found) is not 'every folder gone': no folder_gap anywhere (cryoev
+        register refuses --do then; cryoev/tests). Control: the root there but the folder not -> carried."""
+        for proc in (None, self.proc.parent / "no such root"):
+            with self.subTest(proc=str(proc)):
+                imp = importers.Importer(self.root, laptop=self.lap, cache=self.cache, processing=proc,
+                                         parser=CountingParser()).scan()
+                imp.write(dry_run=True)
+                self.assertFalse([i for i, (_, n) in imp.replaced.items() if importers.FOLDER_GAP in n])
+                self.assertFalse(imp.folder_gone(self.first[self.SID]))
+        self.move_off(self.SID)
+        imp = importers.Importer(self.root, parser=CountingParser(), **self.kw)
+        self.assertTrue(imp.folder_gone(self.first[self.SID]))
 
 
 class Helpers(unittest.TestCase):

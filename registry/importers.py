@@ -55,9 +55,11 @@ Raw imaging (2026-11-05, additive; nothing in Cryo-image-processing is written):
 - folder gone (round 19, #112): a session whose whole folder is not on this machine while its line names a
   local_folder keeps FOLDER_KEYS (local_folder = where it normally lives, sample_labels, status, date_basis) from that
   line, + folder_gap (ends FOLDER_CARRIED). A legacy image whose session / grid only that folder's MANIFEST gave keeps
-  them the same way (+ folder_gap); the folder's tiles are not rebuilt at all, so their lines (and their
-  roboflow_image lines) stay. A training export folder with no COCO now keeps its line whole + folder_gap (no list
-  text: lists/exports/*.tsv not rewritten); a kept dataset (round 18) gets folder_gap too. Folder back: read again,
+  them the same way (IMAGE_FOLDER_KEYS only, + folder_gap); the folder's tiles are not rebuilt at all, so their lines
+  (and their roboflow_image lines) stay. No processing root: nothing carried (cryoev register refuses --do). A
+  training export folder missing a split's COCO, SPLIT_REPORT.md or split_assignment.csv (or all COCO, with anything
+  lost) keeps its line whole + folder_gap naming what is missing (lists/exports/*.tsv not rewritten); a kept dataset
+  gets folder_gap too, and is also kept when its split-file list lost its split file or its export was kept. Folder back: read again,
   folder_gap gone (a `*_gap` removal: register accepts it). list_problems() reports a dataset / export line whose
   list file is missing or differs from its sha256 (report only).
 - image: montage and source_file from the session MANIFEST row. A `YYYYMMDD-N` session's master rows are the ones
@@ -95,7 +97,8 @@ from registry.validate import (EXCLUDED_SESSIONS, REPO, Scan, find_sibling, lv_p
                                read_json, read_jsonl, sha256_file)
 from registry.validate import config  # data_utils.config
 
-PROCESSING = config.processing_root()   # optional: None when not found
+PROCESSING = config.processing_root()   # optional: None when not found (at import; Importer resolves its own)
+_FROM_CONFIG = object()                  # Importer(processing=...) not given: config.processing_root() at that time
 GENERIC = re.compile(r"^(blind|label|labeling)_\d+_[A-Za-z0-9]+$")
 SUPERSEDED = {"lv_20261030_0846": "lv_20261030_0909"}          # old -> new (SUPERSEDED.md)
 LEGACY_MODELS = {"allLayer_run14_20260713": "v0_alllayer_y8n_20260713",   # legacy id -> canonical id
@@ -139,9 +142,15 @@ FOLDER_CARRIED = "kept from the last registry line"       # = portal/modules/dat
 FOLDER_KEYS = ("local_folder", "sample_labels", "status", "date_basis")   # session fields its folder gives
 GAP_SESSION = f"session folder not on this machine: local_folder, sample_labels, status, date_basis {FOLDER_CARRIED}"
 GAP_IMAGE = f"session folder not on this machine: fields from its MANIFEST {FOLDER_CARRIED}"
-GAP_EXPORT = f"export folder has no COCO on this machine: record {FOLDER_CARRIED}"
-GAP_DATASET = f"source export / split file not on this machine: record {FOLDER_CARRIED}"
+IMAGE_FOLDER_KEYS = ("session", "grid", "session_date_basis", "session_grid")   # what a MANIFEST row gives an image
 EXPORT_SOURCE_KEYS = ("counts", "classes", "derived_from", "split_file", "image_list", "counts_listed", "not_listed")
+SPLIT_FILE_METHOD = "split file"         # dataset image_list.method prefix when membership came from split_assignment.csv
+
+
+def folder_gap_text(what, reasons):
+    """`<what> not complete on this machine (<reasons>): record kept from the last registry line` (ends
+    FOLDER_CARRIED, so the portal and the tests see a carry)."""
+    return f"{what} not complete on this machine ({'; '.join(reasons)}): record {FOLDER_CARRIED}"
 META = ("schema", "logged", "recorded_by", "via")
 UPLOAD_LOCK, UPLOAD_LOCK_WAIT = registry.UPLOAD_LOCK, 60.0   # = portal/upload_sessions.py LOCK
 
@@ -497,7 +506,7 @@ def portal_built(folder, datajs=None) -> bool:
 
 
 class Importer:
-    def __init__(self, root, laptop=None, cache=None, processing=PROCESSING, parser=None, via=registry._ENV):
+    def __init__(self, root, laptop=None, cache=None, processing=_FROM_CONFIG, parser=None, via=registry._ENV):
         """`parser`: parse_metadata-compatible callable; default = the canonical one (load_metadata_parser).
         `via`: the agent running the import, stamped on appended lines; not passed = $CRYOEV_VIA, None = a person."""
         self.root = Path(root)
@@ -505,6 +514,8 @@ class Importer:
         self.via = registry.resolve_via(via)
         self.laptop = Path(laptop) if laptop else config.laptop_root(required=False)
         self.cache = Path(cache) if cache else config.cryoai_root(required=False)
+        if processing is _FROM_CONFIG:        # resolved now, not at import (cryoev register checks the same root)
+            processing = config.processing_root()
         self.proc = Path(processing) if processing else None
         self._parser = parser
         pp = parser_path(self.proc)
@@ -789,6 +800,7 @@ class Importer:
         s = self.s
         self.export_stems = {}
         self.exp_counts = {}                # export id -> the record built from this run's files (never a kept one)
+        self.kept_exports = set()           # exports kept whole this run (a dataset made from one is kept too)
         for eid, e in sorted(s.exports.items()):
             d = self.cache / "training images" / eid
             counts, classes, lines, members = {}, [], [], []
@@ -805,7 +817,10 @@ class Importer:
                        note=None if counts else "local placeholder: no COCO in the cache",
                        **self.export_membership(eid, export_list_name(eid), members if counts else None))
             self.exp_counts[eid] = {k: v for k, v in rec.items() if v is not None}
-            self.add("roboflow_export", **(self.kept_export(eid, rec) or rec))
+            kept = self.kept_export(eid, rec)
+            if kept is not None:
+                self.kept_exports.add(eid)
+            self.add("roboflow_export", **(kept or rec))
         for did, d in sorted(s.datasets.items()):
             if not did:
                 continue
@@ -822,7 +837,7 @@ class Importer:
                 created = f"{m[1]}-{m[2]}-{m[3]}T00:00:00"
             img_sha = self.export_stems.get(exp)
             mem = self.membership(did, exp, sf)
-            kept = self.kept_dataset(did, d, mem, er)
+            kept = self.kept_dataset(did, d, mem, er, sf, exp)
             if kept is not None:
                 self.add("dataset", **kept)
                 continue
@@ -858,43 +873,69 @@ class Importer:
             self._cur_datasets = registry.current("dataset", self.root)
         return self._cur_datasets
 
-    def kept_dataset(self, did, d, mem, er):
-        """Source gone (#105): the export's COCO (counts) or the split file / COCO (membership) is not local now but
-        the dataset's line has what it gave -> that record whole (only frozen -> trained derived), and no list text
-        from this run (the registered list stays). No line yet, or nothing the line has would be lost -> None (built
-        as usual; a line that never had counts or a list is simply rebuilt)."""
+    def kept_dataset(self, did, d, mem, er, sf=None, exp=None):
+        """Source gone (#105, #112): the dataset's line has what a source gave that is not local now -> that record
+        whole (only frozen -> trained derived) + folder_gap saying what is missing, and no list text from this run (the
+        registered list stays). Kept when: the export's COCO (counts) is gone; no split file and no COCO (no list);
+        the line's list came from the split file and the split file is gone now (membership would fall back to the
+        export's split folders, DROPPED rows included: a different list, round 19 QC); or its export was kept whole
+        this run (e.g. one split's COCO missing). No line yet, or nothing lost -> None (built as usual)."""
         old = self.current_datasets().get(did)
         if old is None:
             return None
-        counts_gone = not er.get("counts") and not old.get("counts_gap")
-        list_gone = bool(mem.get("image_list_gap")) and bool(old.get("image_list"))
-        if not (counts_gone or list_gone):
+        reasons = []
+        if not er.get("counts") and not old.get("counts_gap"):
+            reasons.append("source export COCO missing")
+        if mem.get("image_list_gap") and old.get("image_list"):
+            reasons.append("no split file and no COCO for its image list")
+        elif not sf and str((old.get("image_list") or {}).get("method") or "").startswith(SPLIT_FILE_METHOD):
+            reasons.append("split file missing (its image list came from it)")
+        if exp and exp in self.kept_exports:
+            reasons.append(f"source export {exp} kept whole")
+        if not reasons:
             return None
         self.lists.pop(f"{LISTS}/{did}.tsv", None)
         rec = {k: v for k, v in old.items() if k not in META}
         if d["runs"] and rec.get("status") == "frozen":
             rec["status"] = "trained"
-        rec[FOLDER_GAP] = GAP_DATASET                       # round 19: a kept record says its source is not here
+        rec[FOLDER_GAP] = folder_gap_text("dataset source", reasons)   # round 19: says what is not here
         return rec
 
     def kept_export(self, eid, rec):
-        """Export folder emptied / its COCO files gone (#112): no COCO now, and the export's line has something this
-        run would lose (EXPORT_SOURCE_KEYS: counts, classes, derived_from, split_file, list, ...) -> that line's record
-        whole + folder_gap, and no list text from this run (the registered list file is not rewritten). No line, or
-        nothing lost (a placeholder that never had COCO) -> None (built as usual). The export folder fully gone is not
-        scanned at all, so its line is simply left as it is."""
-        if rec.get("counts"):
-            return None
+        """Export folder emptied or partly gone (#112): the export's line has something this run would lose -> that
+        line's record whole + folder_gap naming what is missing, and no list text from this run (the registered list
+        file is not rewritten). Lost = a split whose COCO the line counted is missing now; SPLIT_REPORT.md
+        (derived_from) or split_assignment.csv (split_file) missing; or, with no COCO at all, anything in
+        EXPORT_SOURCE_KEYS (e.g. tracking/v2 no longer lists a placeholder's images). With every split's COCO here,
+        not_listed / counts_listed are NOT losses: they change as images get registered. No line, or nothing lost ->
+        None (built as usual). The export folder fully gone is not scanned at all, so its line is left as it is."""
         if not hasattr(self, "_cur_exports"):
             self._cur_exports = registry.current("roboflow_export", self.root)
         old = self._cur_exports.get(eid)
         if old is None:
             return None
         empty = (None, {}, [], "")
-        if not any(old.get(k) not in empty and rec.get(k) in empty for k in EXPORT_SOURCE_KEYS):
+        lost = lambda k: old.get(k) not in empty and rec.get(k) in empty      # noqa: E731
+        reasons = []
+        gone_splits = sorted(set(old.get("counts") or {}) - set(rec.get("counts") or {}))
+        if gone_splits:
+            reasons.append(f"COCO missing for split {', '.join(gone_splits)}")
+        if lost("derived_from"):
+            reasons.append("SPLIT_REPORT.md missing (derived_from)")
+        if lost("split_file"):
+            reasons.append("split_assignment.csv missing")
+        if not rec.get("counts"):
+            if lost("image_list") and not gone_splits:          # a split named above already says why
+                method = str((old.get("image_list") or {}).get("method") or "")
+                reasons.append("tracking/v2 no longer lists its images" if method.startswith("tracking")
+                               else "no COCO for its image list")
+            other = [k for k in ("classes", "counts_listed", "not_listed") if lost(k)]
+            if other and not reasons:
+                reasons.append(f"no COCO ({', '.join(other)} would be lost)")
+        if not reasons:
             return None
         self.lists.pop(export_list_name(eid), None)
-        return {**{k: v for k, v in old.items() if k not in META}, FOLDER_GAP: GAP_EXPORT}
+        return {**{k: v for k, v in old.items() if k not in META}, FOLDER_GAP: folder_gap_text("export folder", reasons)}
 
     def lv_dataset(self, did, d):
         """A dataset built from a label version (data_utils/dataset_from_lv.py) keeps its own record: the registered
@@ -1233,10 +1274,13 @@ class Importer:
 
     def folder_gone(self, old) -> bool:
         """The session line `old` names a local folder (it was read from one) that is not on this machine now (#112).
-        No processing root at all counts as gone too: nothing of the folder was read."""
+        No processing root (None or not a folder) -> False: nothing can be said about one folder then, and `cryoev
+        register` refuses --do without a root (round 19 QC)."""
         if not (isinstance(old, dict) and old.get("local_folder") and old.get("schema") == "session/1"):
             return False
-        return not (self.proc and (self.proc / old["id"]).is_dir())
+        if not (self.proc and self.proc.is_dir()):
+            return False
+        return not (self.proc / old["id"]).is_dir()
 
     @staticmethod
     def carry_folder(rec, old):
@@ -1248,11 +1292,11 @@ class Importer:
 
     @staticmethod
     def carry_image(rec, old):
-        """Image of a session whose folder is gone (#112): fields the new record lacks (its MANIFEST row gave them),
-        from its last line, + folder_gap; nothing lacking -> rec unchanged (a tile only in a MANIFEST is not rebuilt
+        """Image of a session whose folder is gone (#112): IMAGE_FOLDER_KEYS (what its MANIFEST row gave: session,
+        grid, date basis, slot) the new record lacks, from its last line, + folder_gap. Nothing else: a field another
+        source (tracking) dropped is a real change, never carried; nothing lacking -> rec unchanged (a tile only in a MANIFEST is not rebuilt
         at all when its folder is gone, so its line simply stays)."""
-        kept = {k: v for k, v in old.items() if k not in META and k != FOLDER_GAP and v is not None
-                and rec.get(k) is None}
+        kept = {k: old[k] for k in IMAGE_FOLDER_KEYS if old.get(k) is not None and rec.get(k) is None}
         return dict(rec, **kept, **{FOLDER_GAP: GAP_IMAGE}) if kept else rec
 
     def list_problems(self):

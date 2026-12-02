@@ -5,6 +5,7 @@ shows --do does change it, so the hash check can see a write); the never-automat
 read that is allowed (`find push` is a search, not a push)."""
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -315,6 +316,25 @@ class Round9QC(F.Platform):
         self.assertEqual([x["detail"]["phase"] for x in log], ["requested", "result"])
         self.assertIn("would remove fields", log[1]["detail"]["result"]["error"])
 
+    def test_register_refused_without_processing_root(self):
+        """QC round 19: no processing root -> the session / grid / image records can't be checked. The dry run warns
+        and says refused; --do (even with --allow-removals) refuses before importing, exit 2, nothing appended.
+        Control: the fixture's (empty) root is a root: the same --do goes ahead (test_register_do)."""
+        missing = self.tmp / "no processing root here"
+        jsonl = {p.name: p.read_bytes() for p in self.reg.glob("*.jsonl")}
+        with mock.patch.dict(os.environ, {"CRYOEV_PROCESSING_ROOT": str(missing)}):
+            rc, out, err = self.cli("register", "--allow-removals")
+            self.assertEqual(rc, 2, err)
+            self.assertIn(f"WARNING: no processing root found at $CRYOEV_PROCESSING_ROOT ({missing}); "
+                          "session/grid/image records can't be checked", out)
+            self.assertIn("appended (dry run)", out)                         # the dry run still runs
+            with self.as_agent():
+                rc, out, err = self.cli("register", "--do", "--allow-removals")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("no processing root found", err)
+        self.assertEqual({p.name: p.read_bytes() for p in self.reg.glob("*.jsonl")}, jsonl)
+        self.assertFalse((self.reg / "history.html").exists())
+
     def test_register_do(self):
         page = self.reg / "history.html"
         self.assertFalse(page.exists())
@@ -322,6 +342,7 @@ class Round9QC(F.Platform):
             rc, out, err = self.cli("register", "--do", "--allow-removals")
         self.assertEqual(rc, 0, err)
         self.assertIn("history page regenerated", out)
+        self.assertEqual(len(re.findall(r"(?m)^image lists: ", out)), 1, out)   # once: the import's own line
         self.assertTrue(page.is_file() and page.stat().st_size > 1000)
         log = self.action_log()
         self.assertEqual([(x["action"], x["detail"]["phase"], x["actor"], x["detail"]["via"]) for x in log],

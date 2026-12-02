@@ -12,9 +12,15 @@ the current ones (importers.record_diff). A removal other than a `*_gap` reason 
 makes the dry run say refused and --do refuse before importing, unless --allow-removals is given.
 Image lists (round 19, #112 c): both also print whether every dataset / export line's image list file is in
 <registry>/lists and matches its recorded sha256 (importers.Importer.list_problems; a list the import writes counts
-as there). Report only: a missing or different list never refuses the import.
+as there). Report only: a missing or different list never refuses the import. --do prints it once (the import's
+own output), or before refusing.
+No processing root (round 19 QC): without `Cryo-image-processing` (or $CRYOEV_PROCESSING_ROOT) the session / grid /
+image records can't be checked (a missing folder would look like data to drop), so the dry run says so and is refused,
+and --do refuses before importing (exit 2).
 """
 from __future__ import annotations
+
+import os
 
 from cryoev import common as CM
 
@@ -60,12 +66,26 @@ def field_report(I, imp, allow) -> int:
     return 0
 
 
+def processing_problem(I) -> str | None:
+    """None when the processing root (Cryo-image-processing) is found, else the one line that says where it was
+    looked for and what that means."""
+    proc = I.config.processing_root()
+    if proc is not None and proc.is_dir():
+        return None
+    env = os.environ.get("CRYOEV_PROCESSING_ROOT")
+    where = f"$CRYOEV_PROCESSING_ROOT ({env})" if env else f"{I.config.PROCESSING} above {I.config.REPO}"
+    return f"no processing root found at {where}; session/grid/image records can't be checked"
+
+
 def run(a) -> int:
     root = CM.registry_root()
     page = root / "history.html"
 
     def plan():
         I, reg = _importers(), CM.registry()
+        noproc = processing_problem(I)
+        if noproc:
+            print(f"WARNING: {noproc}. --do is refused until it is found.")
         print(f"1. python registry/registry.py --root {root} import --dry-run:")
         imp = I.Importer(root).scan()
         appended = imp.write(dry_run=True)
@@ -83,14 +103,22 @@ def run(a) -> int:
         rc = field_report(I, imp, a.allow_removals)
         print(f"2. then: python registry/history_page.py  -> regenerates {page} (rewritten whole; outputs not "
               f"checked in a dry run)")
+        if noproc:
+            print(f"   REFUSED: {noproc}.")
+            rc = 2
         return rc
 
     def act(who, via):
         I = _importers()
+        noproc = processing_problem(I)
+        if noproc:
+            print(f"REFUSED: {noproc}.")
+            raise CM.CliError(f"refused: {noproc}; nothing written. Set $CRYOEV_PROCESSING_ROOT or run where the "
+                              "processing folder is.")
         imp = I.Importer(root).scan()
         imp.write(dry_run=True)
-        I.print_list_problems(imp.list_problems())
         if field_report(I, imp, a.allow_removals):
+            I.print_list_problems(imp.list_problems())      # the import's own output prints it when it runs
             raise CM.CliError("refused: the import would remove fields from current records (see above); nothing "
                               "written. Pass --allow-removals to import anyway.")
         rc, text = CM.call_main(CM.registry().main, ["--root", str(root), "import"], capture=True)
