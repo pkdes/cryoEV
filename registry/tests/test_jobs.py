@@ -130,9 +130,14 @@ class PlantedSplitCsv(unittest.TestCase):
         list_bytes = lf.read_bytes()
         shutil.rmtree(self.cache / "training images" / V5S1)             # split file gone (copy on Box)
         imp = importers.Importer(self.root, laptop=self.laptop, cache=self.cache, processing=None).scan()
-        self.assertEqual(sum(imp.write().values()), 0)                    # nothing appended, nothing rewritten
-        self.assertEqual(registry.current("dataset", self.root), before)
+        self.assertEqual(dict(imp.write()), {"dataset": 1})               # the flag only (round 19), no list file
+        after = registry.current("dataset", self.root)
+        self.assertEqual(after[V5DS].pop(importers.FOLDER_GAP), importers.GAP_DATASET)
+        strip = lambda recs: {i: {k: v for k, v in r.items() if k not in importers.META} for i, r in recs.items()}  # noqa: E731
+        self.assertEqual(strip(after), strip(before))                     # every other field as it was
         self.assertEqual(lf.read_bytes(), list_bytes)
+        self.assertEqual(sum(importers.Importer(self.root, laptop=self.laptop, cache=self.cache,
+                                            processing=None).scan().write(dry_run=True).values()), 0)   # rerun: 0
         self.assertNotIn(d["image_list"]["file"], imp.lists)
         # control: the record the importer builds without the old line is the unknown one (what would be written)
         imp.out, imp._cur_datasets = [], {}

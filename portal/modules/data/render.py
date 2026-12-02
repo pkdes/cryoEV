@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from portal import upload_sessions as US
 from portal.modules.data.records import (
-    DETAIL_LIST, KIND_TITLES, PAGE_N, PREFIX, TEMPLATE, THUMB_PX, entity_href, esc, join_bits, lineage_href,
+    DETAIL_LIST, FOLDER_NOTE, KIND_TITLES, PAGE_N, PREFIX, TEMPLATE, THUMB_PX, entity_href, esc, join_bits, lineage_href,
     _number, plural)
 from portal.modules.data.graphs import SOURCE_ENTITIES, lab_graph_href, source_focus
 
@@ -260,6 +260,8 @@ def render_detail(d, error, extra="") -> str:
         out.append(f'<p class="cj-mut">{esc(US.CARRIED_NOTE)}</p>')
     elif d.get("gap"):
         out.append(f'<p class="cj-mut">Acquisition details are not available: {esc(d["gap"])}</p>')
+    if d.get("folder_carried"):                      # values kept from the last import, folder not here (#112)
+        out.append(f'<p class="cj-mut">{esc(FOLDER_NOTE)}</p>')
     if kind == "session":
         out.append(render_session_extras(d, extra))
     elif kind == "model":

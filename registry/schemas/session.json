@@ -550,6 +550,13 @@
    },
    "additionalProperties": false,
    "description": "Session details typed in the portal for an uploaded session (upload-owned: the importer carries it forward): scope slot -> grid id as typed, scope slot -> sample name shown (tile names unchanged), prep notes, who and when"
+  },
+  "folder_gap": {
+   "type": [
+    "string",
+    "null"
+   ],
+   "description": "Set when the session's folder is not on this machine (round 19, #112): local_folder (where it normally lives), sample_labels, status and date_basis were kept from the last registry line. Ends 'kept from the last registry line'. Gone when the folder is back"
   }
  },
  "required": [

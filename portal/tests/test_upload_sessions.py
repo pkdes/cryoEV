@@ -249,6 +249,8 @@ class Unit(unittest.TestCase):
         dirs = {k: self.tmp / k for k in ("lap", "cai", "proc")}
         for p in dirs.values():
             p.mkdir()
+        for sid in (LAB_SID, NEW_SID):          # LAB's local_folder is here (else round 19 flags it as gone)
+            (dirs["proc"] / sid).mkdir()
 
         def importer(rec):
             imp = importers.Importer(self.reg, laptop=dirs["lap"], cache=dirs["cai"], processing=dirs["proc"])

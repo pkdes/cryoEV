@@ -52,6 +52,14 @@ Raw imaging (2026-11-05, additive; nothing in Cryo-image-processing is written):
   upload session the portal's top-level ones) are carried from that line, and acquisition_gap says so. Raw back:
   recomputed, and the gap is gone (it is never carried). The mdoc cache drops an entry only when its session's raw
   was read this run and the file is not there any more; a session whose raw is gone keeps its entries.
+- folder gone (round 19, #112): a session whose whole folder is not on this machine while its line names a
+  local_folder keeps FOLDER_KEYS (local_folder = where it normally lives, sample_labels, status, date_basis) from that
+  line, + folder_gap (ends FOLDER_CARRIED). A legacy image whose session / grid only that folder's MANIFEST gave keeps
+  them the same way (+ folder_gap); the folder's tiles are not rebuilt at all, so their lines (and their
+  roboflow_image lines) stay. A training export folder with no COCO now keeps its line whole + folder_gap (no list
+  text: lists/exports/*.tsv not rewritten); a kept dataset (round 18) gets folder_gap too. Folder back: read again,
+  folder_gap gone (a `*_gap` removal: register accepts it). list_problems() reports a dataset / export line whose
+  list file is missing or differs from its sha256 (report only).
 - image: montage and source_file from the session MANIFEST row. A `YYYYMMDD-N` session's master rows are the ones
   whose key_source names that folder (validate.master_folder); they belong to that session only.
 
@@ -123,6 +131,18 @@ UPLOAD_KEYS = ("conversions", "details")  # session keys the portal owns (= port
 ACQ_KEYS = ("instrument", "magnification", "pixel_size_a", "defocus_um", "target_defocus_um", "dose", "voltage_kv",
             "binning", "acq_dates", "n_mdoc", "n_imaging", "n_other", "other_magnification")   # = upload_sessions.py
 ACQ_CARRIED = "acquisition values kept from the last registry line"   # appended to acquisition_gap when carried
+# Folder gone (round 19, #112): one flag, `folder_gap`, on every line whose values were carried because the folder
+# they come from is not on this machine. It ends with FOLDER_CARRIED; like every `*_gap` its removal (folder back) is
+# removal_ok, so `register --do` accepts the restore.
+FOLDER_GAP = "folder_gap"
+FOLDER_CARRIED = "kept from the last registry line"       # = portal/modules/data/records.py FOLDER_CARRIED (tied)
+FOLDER_KEYS = ("local_folder", "sample_labels", "status", "date_basis")   # session fields its folder gives
+GAP_SESSION = f"session folder not on this machine: local_folder, sample_labels, status, date_basis {FOLDER_CARRIED}"
+GAP_IMAGE = f"session folder not on this machine: fields from its MANIFEST {FOLDER_CARRIED}"
+GAP_EXPORT = f"export folder has no COCO on this machine: record {FOLDER_CARRIED}"
+GAP_DATASET = f"source export / split file not on this machine: record {FOLDER_CARRIED}"
+EXPORT_SOURCE_KEYS = ("counts", "classes", "derived_from", "split_file", "image_list", "counts_listed", "not_listed")
+META = ("schema", "logged", "recorded_by", "via")
 UPLOAD_LOCK, UPLOAD_LOCK_WAIT = registry.UPLOAD_LOCK, 60.0   # = portal/upload_sessions.py LOCK
 
 
@@ -497,6 +517,8 @@ class Importer:
         self.lists = {}                     # registry-relative path -> text (written by write())
         self.acq_unread = set()             # sessions whose raw metadata was not read at all (write() carries)
         self.replaced = {}                  # id -> (current line, record appended / to append) for changed records
+        self.planned = {}                   # id -> record appended / to append (new or changed): list_problems()
+        self.list_writes = {}               # registry-relative list file -> bytes written / to write this run
 
     def refuse(self, why, ident):
         self.refused[why] += 1
@@ -766,6 +788,7 @@ class Importer:
     def exports_datasets_runs(self):
         s = self.s
         self.export_stems = {}
+        self.exp_counts = {}                # export id -> the record built from this run's files (never a kept one)
         for eid, e in sorted(s.exports.items()):
             d = self.cache / "training images" / eid
             counts, classes, lines, members = {}, [], [], []
@@ -777,11 +800,12 @@ class Importer:
                 lines += [f"{split}\t{ids.image_key(im['file_name'])}\n" for im in c["images"] if im["id"] in keep]
                 members += [(im, split, im["id"] in keep) for im in c["images"]]
             self.export_stems[eid] = (hashlib.sha256("".join(sorted(lines)).encode()).hexdigest() if lines else None)
-            self.add("roboflow_export", id=eid, path=str(d), counts=counts, classes=classes,
-                     derived_from=e["derived_from"], split_file=e["split_file"].name if e["split_file"] else None,
-                     note=None if counts else "local placeholder: no COCO in the cache",
-                     **self.export_membership(eid, export_list_name(eid), members if counts else None))
-        self.exp_counts = {r["id"]: r for ent, r in self.out if ent == "roboflow_export"}
+            rec = dict(id=eid, path=str(d), counts=counts, classes=classes,
+                       derived_from=e["derived_from"], split_file=e["split_file"].name if e["split_file"] else None,
+                       note=None if counts else "local placeholder: no COCO in the cache",
+                       **self.export_membership(eid, export_list_name(eid), members if counts else None))
+            self.exp_counts[eid] = {k: v for k, v in rec.items() if v is not None}
+            self.add("roboflow_export", **(self.kept_export(eid, rec) or rec))
         for did, d in sorted(s.datasets.items()):
             if not did:
                 continue
@@ -847,10 +871,30 @@ class Importer:
         if not (counts_gone or list_gone):
             return None
         self.lists.pop(f"{LISTS}/{did}.tsv", None)
-        rec = {k: v for k, v in old.items() if k not in ("schema", "logged", "recorded_by", "via")}
+        rec = {k: v for k, v in old.items() if k not in META}
         if d["runs"] and rec.get("status") == "frozen":
             rec["status"] = "trained"
+        rec[FOLDER_GAP] = GAP_DATASET                       # round 19: a kept record says its source is not here
         return rec
+
+    def kept_export(self, eid, rec):
+        """Export folder emptied / its COCO files gone (#112): no COCO now, and the export's line has something this
+        run would lose (EXPORT_SOURCE_KEYS: counts, classes, derived_from, split_file, list, ...) -> that line's record
+        whole + folder_gap, and no list text from this run (the registered list file is not rewritten). No line, or
+        nothing lost (a placeholder that never had COCO) -> None (built as usual). The export folder fully gone is not
+        scanned at all, so its line is simply left as it is."""
+        if rec.get("counts"):
+            return None
+        if not hasattr(self, "_cur_exports"):
+            self._cur_exports = registry.current("roboflow_export", self.root)
+        old = self._cur_exports.get(eid)
+        if old is None:
+            return None
+        empty = (None, {}, [], "")
+        if not any(old.get(k) not in empty and rec.get(k) in empty for k in EXPORT_SOURCE_KEYS):
+            return None
+        self.lists.pop(export_list_name(eid), None)
+        return {**{k: v for k, v in old.items() if k not in META}, FOLDER_GAP: GAP_EXPORT}
 
     def lv_dataset(self, did, d):
         """A dataset built from a label version (data_utils/dataset_from_lv.py) keeps its own record: the registered
@@ -1115,6 +1159,8 @@ class Importer:
             if old and old.get("schema") != rec["schema"]:
                 self.refuse(f"{entity}: id already used by {old.get('schema')}", rid)
                 continue
+            if entity == "image" and old and self.folder_gone(cur.get(old.get("session") or "")):
+                rec = self.carry_image(rec, old)                  # before the session check: its session is kept
             if entity == "image" and rid in img_session and img_session[rid] != rec.get("session"):
                 self.refuse("image: existing key arrives with a different session", rid)
                 continue
@@ -1134,6 +1180,8 @@ class Importer:
                 rec = dict(rec, **{k: old[k] for k in UPLOAD_KEYS if old.get(k) is not None and rec.get(k) is None})
                 if rid in self.acq_unread:                        # raw not read now: keep what the last line had
                     rec = self.carry_acquisition(rec, old)
+                if self.folder_gone(old):                         # whole folder not here: keep its fields (#112)
+                    rec = self.carry_folder(rec, old)
             files = self.list_files(rec)
             if old is not None:
                 full = registry.derive(entity, rec)
@@ -1150,6 +1198,8 @@ class Importer:
             except registry.RegistryError as e:
                 self.refuse(f"{entity}: {str(e)[:90]}", rid)
                 continue
+            self.planned[rid] = registry.derive(entity, rec)
+            self.list_writes.update(files or {})
             appended[entity] += 1
             lists_written += n_files
             if entity == "image":
@@ -1157,6 +1207,7 @@ class Importer:
             if entity == "roboflow_image":
                 stem_rf[rec["stem"]] = rid
         lists_written += self.write_lists(dry_run, only=repair)
+        self.list_writes.update({rel: self.lists[rel].encode("utf-8") for rel in repair if rel in self.lists})
         if lists_written:
             appended["(image list files)"] += lists_written
         prod_id, who = PRODUCTION
@@ -1179,6 +1230,58 @@ class Importer:
             return rec
         gap = rec.get("acquisition_gap") or "raw metadata not read"
         return dict(rec, **kept, acquisition_gap=f"{gap}; {ACQ_CARRIED}")
+
+    def folder_gone(self, old) -> bool:
+        """The session line `old` names a local folder (it was read from one) that is not on this machine now (#112).
+        No processing root at all counts as gone too: nothing of the folder was read."""
+        if not (isinstance(old, dict) and old.get("local_folder") and old.get("schema") == "session/1"):
+            return False
+        return not (self.proc and (self.proc / old["id"]).is_dir())
+
+    @staticmethod
+    def carry_folder(rec, old):
+        """Session whose folder is gone (#112): FOLDER_KEYS from its last line (where the folder normally lives, the
+        sample key's labels, processed, date from the folder) + folder_gap. Folder back: everything is read from it
+        again and folder_gap goes (it is never carried itself)."""
+        kept = {k: old[k] for k in FOLDER_KEYS if old.get(k) is not None}
+        return dict(rec, **kept, **{FOLDER_GAP: GAP_SESSION})
+
+    @staticmethod
+    def carry_image(rec, old):
+        """Image of a session whose folder is gone (#112): fields the new record lacks (its MANIFEST row gave them),
+        from its last line, + folder_gap; nothing lacking -> rec unchanged (a tile only in a MANIFEST is not rebuilt
+        at all when its folder is gone, so its line simply stays)."""
+        kept = {k: v for k, v in old.items() if k not in META and k != FOLDER_GAP and v is not None
+                and rec.get(k) is None}
+        return dict(rec, **kept, **{FOLDER_GAP: GAP_IMAGE}) if kept else rec
+
+    def list_problems(self):
+        """(#112 c) Every current dataset / export line (with this run's lines on top, a dry run's too) whose
+        image_list file is not in the registry folder or whose bytes do not match its recorded sha256 ->
+        [(entity, id, file, problem)]. A list this run writes counts as there. Report only: it never refuses."""
+        recs = {**registry.current(root=self.root), **self.planned}
+        out = []
+        for rid, r in sorted(recs.items()):
+            ent = str(r.get("schema", "")).split("/")[0]
+            il = r.get("image_list")
+            if ent not in ("dataset", "roboflow_export") or not isinstance(il, dict) or not il.get("file"):
+                continue
+            rel = str(il["file"])
+            data = self.list_writes.get(rel)
+            if data is None:
+                try:
+                    path = registry.registry_file(self.root, rel)
+                except registry.RegistryError as e:
+                    out.append((ent, rid, rel, str(e)[:90]))
+                    continue
+                if not path.is_file():
+                    out.append((ent, rid, rel, "missing"))
+                    continue
+                data = path.read_bytes()
+            sha = il.get("sha256")
+            if sha and hashlib.sha256(data).hexdigest() != sha:
+                out.append((ent, rid, rel, "sha256 differs from the record"))
+        return out
 
     def field_diff(self):
         """After write() (a dry run too): what the appended lines remove / change against the current ones ->
@@ -1249,7 +1352,7 @@ def run(root, dry_run=False, **kw):
     cur = registry.current(root=root)
     by = Counter((v["schema"].split("/")[0], v.get("status") or "-") for v in cur.values())
     return {"appended": appended, "refused": imp.refused, "examples": dict(imp.examples),
-            "excluded": imp.excluded, "current": by, "dry_run": dry_run}
+            "excluded": imp.excluded, "current": by, "dry_run": dry_run, "list_problems": imp.list_problems()}
 
 
 def import_label_versions(root, via=None, laptop=None, only=None):
@@ -1276,3 +1379,20 @@ def print_result(res):
     print("current by entity/status:")
     for (e, st), n in sorted(res["current"].items()):
         print(f"  {e:16} {st:12} {n}")
+    print_list_problems(res.get("list_problems"))
+
+
+def print_list_problems(problems, examples=5):
+    """(#112 c) The image-list check, one line + examples; `None` (not checked) prints nothing."""
+    if problems is None:
+        return
+    if not problems:
+        print("image lists: every dataset / export list file is in the registry folder and matches its sha256")
+        return
+    by = Counter(p for _e, _i, _f, p in problems)
+    print(f"image lists: {len(problems)} PROBLEM(S) (report only; the import is not refused): "
+          + ", ".join(f"{k} x{v}" for k, v in sorted(by.items())))
+    for ent, rid, rel, why in problems[:examples]:
+        print(f"  {ent} {rid}: {rel}: {why}")
+    if len(problems) > examples:
+        print(f"  ... and {len(problems) - examples} more")

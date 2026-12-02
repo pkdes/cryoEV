@@ -301,12 +301,14 @@ class Round9QC(F.Platform):
         self.assertIn("removed  run.job_bundle x1", out)
         self.assertIn("removed  model.classes x1", out)
         self.assertIn("DRY RUN: refused", out)
+        self.assertRegex(out, r"(?m)^image lists: ")                     # round 19: the list check is reported
         self.assertEqual(self.snapshot(), before)
         jsonl = {p.name: p.read_bytes() for p in self.reg.glob("*.jsonl")}
         with self.as_agent():
             rc, out, err = self.cli("register", "--do")
         self.assertEqual(rc, 2, err)
         self.assertIn("--allow-removals", err)
+        self.assertRegex(out, r"(?m)^image lists: ")                     # --do reports it too
         self.assertEqual({p.name: p.read_bytes() for p in self.reg.glob("*.jsonl")}, jsonl)
         self.assertFalse((self.reg / "history.html").exists())
         log = self.action_log()

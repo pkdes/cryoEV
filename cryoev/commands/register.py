@@ -10,6 +10,9 @@ that would follow (its output is not checked in a dry run).
 Removal guard (round 18): the dry run also prints, per entity.field, what the new lines would remove or change against
 the current ones (importers.record_diff). A removal other than a `*_gap` reason going away (importers.removal_ok)
 makes the dry run say refused and --do refuse before importing, unless --allow-removals is given.
+Image lists (round 19, #112 c): both also print whether every dataset / export line's image list file is in
+<registry>/lists and matches its recorded sha256 (importers.Importer.list_problems; a list the import writes counts
+as there). Report only: a missing or different list never refuses the import.
 """
 from __future__ import annotations
 
@@ -72,7 +75,8 @@ def run(a) -> int:
         cur = reg.current(root=root)
         by = I.Counter((v["schema"].split("/")[0], v.get("status") or "-") for v in cur.values())
         I.print_result({"appended": appended, "refused": imp.refused, "examples": dict(imp.examples),
-                        "excluded": imp.excluded, "current": by, "dry_run": True})
+                        "excluded": imp.excluded, "current": by, "dry_run": True,
+                        "list_problems": imp.list_problems()})
         if prod:
             print(f"   would restate production for {prod} as recorded by the user ({I.PRODUCTION[1]}): one "
                   f"set-status line, never stamped with an agent")
@@ -85,6 +89,7 @@ def run(a) -> int:
         I = _importers()
         imp = I.Importer(root).scan()
         imp.write(dry_run=True)
+        I.print_list_problems(imp.list_problems())
         if field_report(I, imp, a.allow_removals):
             raise CM.CliError("refused: the import would remove fields from current records (see above); nothing "
                               "written. Pass --allow-removals to import anyway.")

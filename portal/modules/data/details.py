@@ -17,7 +17,8 @@ from portal import titles as TT
 from portal import upload_sessions as US
 from portal.modules.data.records import (
     PAGE_N, PREDICTION_PACKAGE_ID, PREFIX, SCHEMA, SET_KIND_NAMES, STRIP_N, THUMB_MAX_PIXELS, THUMB_PX, cached,
-    class_mapping, class_names, _decoders, _dict, entity_href, _files_cache, format_number, image_count_of,
+    class_mapping, class_names, _decoders, _dict, entity_href, _files_cache, folder_carried, format_number,
+    image_count_of,
     label_title, _list, magnification_text, metric_name, _number, package_images_for, package_meta, plural, ref_hidden,
     review_folder, review_note, session_files, session_images, session_tags, set_images, set_is_visible, set_title,
     short_date, slot_sort_key, split_counts, status_tags, status_word, _text, thumb_version, upload_images,
@@ -195,7 +196,7 @@ def detail_session(records, record, page=None, viewer=None) -> dict:
             "instrument", "magnification", "pixel_size_a", "defocus_um", "dose", "voltage_kv", "binning",
             "acq_dates", "n_mdoc", "n_imaging", "n_other", "other_magnification")},
         gap=None if from_upload else _text(record.get("acquisition_gap")), upload=upload,
-        gap_carried=not from_upload and US.acquisition_carried(record),
+        gap_carried=not from_upload and US.acquisition_carried(record), folder_carried=folder_carried(record),
         images_word="processed" if lab_files or not files else "from the upload",
         analyses=session_analyses(records, sid, viewer) if viewer is not None else [])
     if page is None:
@@ -408,7 +409,7 @@ def detail_images(records, entity, record, viewer, page) -> dict:
     elif package_shown and PREDICTION_PACKAGE_ID.match(package_shown):
         open_review = f"/reviews/go/{quote(package_shown, safe='')}"
     detail = make_detail("images", set_id, set_title(records, entity, record), chips, fields,
-                         set_kind=entity, review_url=open_review)
+                         set_kind=entity, review_url=open_review, folder_carried=folder_carried(record))
     if entity == "roboflow_export":
         detail["note"] = "Thumbnails are not shown for Roboflow exports."
     detail.update(thumbnails("images", set_id, set_images(records, set_id, viewer), page))
@@ -501,7 +502,7 @@ def detail_dataset(records, record, viewer, page) -> dict:
         field("Note", _text(record.get("note"))))
     detail = make_detail("dataset", dataset_id, dataset_id, status_tags(record), fields,
                          models=[{"id": m, "url": entity_href("model", m)} for m in models],
-                         class_map=class_mapping(record))
+                         class_map=class_mapping(record), folder_carried=folder_carried(record))
     if not files:
         detail["note"] = "No example images are linked to this dataset."
     detail.update(thumbnails("dataset", dataset_id, files, page))

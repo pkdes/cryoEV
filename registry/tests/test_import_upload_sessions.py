@@ -52,6 +52,7 @@ class UploadKeys(unittest.TestCase):
         self.root = t / "registry"
         for d in ("lap", "cai", "proc"):
             (t / d).mkdir()
+        (t / "proc" / SID).mkdir()          # lab_record's local_folder is here (else round 19 flags it as gone)
         self.dirs = dict(laptop=t / "lap", cache=t / "cai", processing=t / "proc")
 
     def tearDown(self):

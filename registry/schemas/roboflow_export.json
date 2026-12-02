@@ -164,6 +164,13 @@
     "null"
    ],
    "description": "reason -> n: excluded_session (in the export, left out of the list), not_in_registry (listed, no image record)"
+  },
+  "folder_gap": {
+   "type": [
+    "string",
+    "null"
+   ],
+   "description": "Set when the export folder has no COCO on this machine (round 19, #112): the record was kept whole from the last registry line (its list file not rewritten). Ends 'kept from the last registry line'"
   }
  },
  "required": [

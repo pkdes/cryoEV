@@ -14,8 +14,10 @@ raw .mdoc/.idoc (canonical cryoem_core parse_metadata), image montage / source_f
   loses the fields; a file gone from a raw folder that is read is dropped from the cache).
   Real sample labels and scope names are read from the workspace at test time, never written here.
 """
+import contextlib
 import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -390,6 +392,232 @@ class RawGone(unittest.TestCase):
         after = self.cache_keys()
         self.assertNotIn(self.other.relative_to(self.proc).as_posix(), after)
         self.assertEqual(after - before, {"20990101/" + RAW + "/grid1-pos2.mrc.mdoc"})
+
+
+EXPORT, EXPORT_PARENT = "roboflow - 20990101 synth v1", "roboflow - 20990101 synth v0"
+
+
+def build_export(cache, coco=True, extras=True):
+    """A training export in <cache>/training images: COCO train / valid (2 + 1 images; tile_a_png is a registered
+    legacy image, e1/e2 are not), SPLIT_REPORT.md (derived_from) and split_assignment.csv (split_file)."""
+    d = cache / "training images" / EXPORT
+    d.mkdir(parents=True, exist_ok=True)
+    if coco:
+        for split, names in (("train", ["e1_png.rf.0a.jpg", "tile_a_png.rf.0b.jpg"]), ("valid", ["e2_png.rf.0c.jpg"])):
+            w(d / split / "_annotations.coco.json", json.dumps(
+                {"images": [{"id": i, "file_name": n} for i, n in enumerate(names)],
+                 "annotations": [{"id": 0, "image_id": 0, "category_id": 1}],
+                 "categories": [{"id": 0, "name": "evs", "supercategory": "none"},
+                                {"id": 1, "name": "ev", "supercategory": "evs"}]}))
+    if extras:
+        w(d / "SPLIT_REPORT.md", f"# split\nSource: `{EXPORT_PARENT}`\n")
+        w(d / "split_assignment.csv", "image,batch,split\ne1.png,20990101-2 x,train\ntile_a.png,20990101 x,train\n"
+                                      "e2.png,20990101-2 x,valid\n")
+    return d
+
+
+def strip_meta(recs):
+    return {i: {k: v for k, v in r.items() if k not in importers.META} for i, r in recs.items()}
+
+
+def files_digest(root, sub="lists"):
+    """{registry-relative path: bytes} of every file under <root>/<sub> (the image lists)."""
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted((Path(root) / sub).rglob("*"))
+            if p.is_file()}
+
+
+@unittest.skipUnless(PARSER, "canonical parser cryoem_core/metadata.py not found")
+class FolderGone(unittest.TestCase):
+    """Round 19 (#112): a whole session folder moved off this machine (session still in the master), or a training
+    export folder left empty. The lines keep their last values + folder_gap; nothing is removed or changed except the
+    flag (and the round-18 acquisition note); the folder back -> every record, list and the mdoc cache as if it
+    never left. Image lists: a missing / different list of a kept record is reported, never rewritten.
+    Controls: all folders present -> 0 diff; the carry switched off -> the same move removes fields (the check sees
+    a loss); a list the import can rebuild is repaired, not reported."""
+    SID = "20990101-2"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.proc, self.root, self.box = t / "proc", t / "registry", t / "moved to Box"
+        for d in ("CryoAI-laptop", "CryoAI/training images", "CryoAI/training outputs", "moved to Box"):
+            (t / d).mkdir(parents=True)
+        self.lap, self.cache = t / "CryoAI-laptop", t / "CryoAI"
+        self.kw = dict(laptop=self.lap, cache=self.cache, processing=self.proc)
+        build_proc(self.proc)
+        w(self.proc / "20990101" / RAW / "grid1-pos1.mrc.mdoc", header() + zsec(0, 11000, 7.362, -4.0, 3.6, "09:00:00"))
+        # a legacy (tracked) image whose session / grid only its MANIFEST row gives
+        w(self.lap / "tracking" / "v2" / "prelipo_tracking.csv", "stem,session_date,grid_id,grid\ntile_a_png,,,\n")
+        self.export_dir = build_export(self.cache)
+        res = self.run_import()
+        self.assertFalse(res["refused"], res["refused"])
+        self.first = registry.current(root=self.root)
+        self.first_files = files_digest(self.root) | {"cache": (self.root / importers.MDOC_CACHE).read_bytes()}
+        self.list_rel = self.first[EXPORT]["image_list"]["file"]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_import(self):
+        return importers.run(self.root, parser=CountingParser(), **self.kw)
+
+    def dry(self):
+        imp = importers.Importer(self.root, parser=CountingParser(), **self.kw).scan()
+        appended = imp.write(dry_run=True)
+        return imp, appended
+
+    def files_now(self):
+        return files_digest(self.root) | {"cache": (self.root / importers.MDOC_CACHE).read_bytes()}
+
+    def move_off(self, sid):
+        (self.proc / sid).rename(self.box / sid)
+
+    def move_back(self, sid):
+        (self.box / sid).rename(self.proc / sid)
+
+    def empty_export(self):
+        for p in list(self.export_dir.iterdir()):
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+
+    def test_fixture_has_what_a_move_would_lose(self):
+        s, e, im = self.first[self.SID], self.first[EXPORT], self.first["tile_a_png"]
+        self.assertEqual((s["status"], s["date_basis"], s["local_folder"], s["sample_labels"]),
+                         ("processed", "folder", f"proc/{self.SID}", {"5": "Sample E"}))
+        self.assertNotIn("acquisition_gap", s)
+        self.assertEqual((e["derived_from"], e["split_file"], e["not_listed"]),
+                         (EXPORT_PARENT, "split_assignment.csv", {"not_in_registry": 2}))
+        self.assertEqual(e["image_list"]["method"], "export COCO split folders")
+        self.assertEqual((im["session"], im["grid"], im["session_date_basis"], im["session_grid"]),
+                         ("20990101", "9901", "folder", "1"))
+        self.assertIn(f"{self.SID}__e1_png", self.first)
+        self.assertIn(self.list_rel, self.first_files)
+
+    def test_control_all_present_zero_diff(self):
+        imp, appended = self.dry()
+        self.assertEqual(sum(appended.values()), 0, appended)
+        self.assertEqual(imp.field_diff(), ([], [], []))
+        self.assertEqual(imp.list_problems(), [])
+
+    def test_session_folder_gone_then_back(self):
+        self.move_off(self.SID)
+        imp, appended = self.dry()
+        removed, changed, blocking = imp.field_diff()
+        self.assertEqual((removed, changed), ([], []))
+        self.assertEqual(dict(appended), {"session": 1})                    # the session line only: the flag
+        self.run_import()
+        cur = registry.current(root=self.root)
+        s, s1 = cur[self.SID], self.first[self.SID]
+        for k in importers.FOLDER_KEYS + importers.ACQ_KEYS:
+            self.assertEqual(s.get(k), s1.get(k), k)
+        self.assertEqual(s[importers.FOLDER_GAP], importers.GAP_SESSION)
+        self.assertIn(importers.ACQ_CARRIED, s["acquisition_gap"])           # round 18's note, as before
+        added = {k for k in s if k not in s1} - set(importers.META)
+        self.assertEqual(added, {importers.FOLDER_GAP, "acquisition_gap"})
+        others = strip_meta({i: r for i, r in cur.items() if i != self.SID})
+        self.assertEqual(others, strip_meta({i: r for i, r in self.first.items() if i != self.SID}))   # images too
+        self.assertEqual(self.files_now(), self.first_files)                 # lists and mdoc cache untouched
+        self.assertEqual(sum(self.run_import()["appended"].values()), 0)     # rerun: nothing new
+        self.move_back(self.SID)
+        imp, _ = self.dry()
+        removed, changed, blocking = imp.field_diff()
+        self.assertEqual(sorted(k for _, i, k, _, _ in removed), ["acquisition_gap", importers.FOLDER_GAP])
+        self.assertEqual((changed, blocking), ([], []))                     # register --do accepts the restore
+        self.run_import()
+        self.assertEqual(strip_meta(registry.current(root=self.root)), strip_meta(self.first))
+        self.assertEqual(self.files_now(), self.first_files)
+
+    def test_control_without_carry_session_fields_are_lost(self):
+        """The check above sees a loss: with carry_folder switched off the same move removes / changes fields."""
+        self.move_off(self.SID)
+        with mock.patch.object(importers.Importer, "carry_folder", staticmethod(lambda rec, old: rec)):
+            imp, _ = self.dry()
+        removed, changed, blocking = imp.field_diff()
+        self.assertEqual({k for _, i, k, _, _ in removed if i == self.SID}, {"local_folder", "sample_labels"})
+        self.assertEqual({k for _, i, k, _, _ in changed if i == self.SID}, {"status", "date_basis"})
+        self.assertTrue(blocking)
+
+    def test_legacy_image_fields_from_manifest_kept(self):
+        self.move_off("20990101")
+        imp, appended = self.dry()
+        self.assertEqual(imp.field_diff()[:2], ([], []))
+        self.assertFalse(imp.refused, imp.refused)
+        self.assertEqual(dict(appended), {"session": 1, "image": 1})
+        self.run_import()
+        im = registry.current("image", self.root)["tile_a_png"]
+        self.assertEqual(im.pop(importers.FOLDER_GAP), importers.GAP_IMAGE)
+        self.assertEqual(strip_meta({"x": im}), strip_meta({"x": self.first["tile_a_png"]}))
+        self.move_back("20990101")
+        self.run_import()
+        self.assertEqual(strip_meta(registry.current(root=self.root)), strip_meta(self.first))
+        # control: without carry_image the image would arrive without its session (refused, never written)
+        self.move_off("20990101")
+        with mock.patch.object(importers.Importer, "carry_image", staticmethod(lambda rec, old: rec)):
+            imp, _ = self.dry()
+        self.assertIn("image: existing key arrives with a different session", imp.refused)
+
+    def test_export_folder_emptied_kept_whole_then_back(self):
+        for what, (coco, extras) in (("emptied", (False, False)), ("COCO files missing", (False, True))):
+            with self.subTest(what):
+                self.empty_export()
+                build_export(self.cache, coco=coco, extras=extras)
+                list_path = self.root / self.list_rel
+                mtime = list_path.stat().st_mtime_ns
+                imp, appended = self.dry()
+                self.assertEqual(imp.field_diff()[:2], ([], []))
+                self.assertEqual(dict(appended), {"roboflow_export": 1})       # the flag; no list file
+                self.assertNotIn(self.list_rel, imp.lists)
+                self.run_import()
+                e = registry.current("roboflow_export", self.root)[EXPORT]
+                self.assertEqual(e.pop(importers.FOLDER_GAP), importers.GAP_EXPORT)
+                self.assertEqual(strip_meta({"x": e}), strip_meta({"x": self.first[EXPORT]}))
+                self.assertEqual((self.files_now(), list_path.stat().st_mtime_ns), (self.first_files, mtime))
+                self.assertEqual(sum(self.run_import()["appended"].values()), 0)
+                self.empty_export()
+                build_export(self.cache)                                       # back
+                self.run_import()
+                self.assertEqual(strip_meta(registry.current(root=self.root)), strip_meta(self.first))
+                self.assertEqual(self.files_now(), self.first_files)
+
+    def test_control_without_kept_export_fields_are_lost(self):
+        self.empty_export()
+        with mock.patch.object(importers.Importer, "kept_export", lambda self, eid, rec: None):
+            imp, _ = self.dry()
+        removed, changed, blocking = imp.field_diff()
+        self.assertEqual({k for _, i, k, _, _ in removed if i == EXPORT},
+                         {"derived_from", "split_file", "not_listed", "counts_listed"})
+        self.assertEqual({k for _, i, k, _, _ in changed if i == EXPORT}, {"counts", "classes", "image_list"})
+        self.assertTrue(blocking)
+
+    def test_list_missing_or_wrong_sha_reported(self):
+        self.empty_export()                                                    # the list can't be rebuilt now
+        self.run_import()
+        list_path = self.root / self.list_rel
+        good = list_path.read_bytes()
+        for what, change, why in (("missing", list_path.unlink, "missing"),
+                                  ("wrong sha", lambda: list_path.write_bytes(good + b"x_png\ttrain\n"),
+                                   "sha256 differs from the record")):
+            with self.subTest(what):
+                change()
+                imp, _ = self.dry()
+                self.assertEqual(imp.list_problems(), [("roboflow_export", EXPORT, self.list_rel, why)])
+                res = self.run_import()                                        # --do: reported, not refused
+                self.assertEqual(res["list_problems"], [("roboflow_export", EXPORT, self.list_rel, why)])
+                self.assertEqual(sum(res["appended"].values()), 0)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    importers.print_result(res)
+                self.assertIn("image lists: 1 PROBLEM(S)", out.getvalue())
+                self.assertIn(f"{EXPORT}: {self.list_rel}: {why}", out.getvalue())
+                list_path.write_bytes(good)
+        self.assertEqual(self.run_import()["list_problems"], [])
+
+    def test_control_rebuildable_list_is_repaired_not_reported(self):
+        (self.root / self.list_rel).unlink()                                   # export folder still here
+        imp, appended = self.dry()
+        self.assertEqual(imp.list_problems(), [])
+        self.assertEqual(appended["(image list files)"], 1)
+        self.run_import()
+        self.assertEqual(self.files_now(), self.first_files)
 
 
 class Helpers(unittest.TestCase):

@@ -332,6 +332,13 @@
     "null"
    ],
    "description": "why image_list / counts_trained are unknown"
+  },
+  "folder_gap": {
+   "type": [
+    "string",
+    "null"
+   ],
+   "description": "Set when the dataset's source (export COCO / split file) is not on this machine (rounds 18-19, #105 #112): the record was kept whole from the last registry line. Ends 'kept from the last registry line'"
   }
  },
  "required": [

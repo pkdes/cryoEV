@@ -10,7 +10,8 @@ from pathlib import Path
 from portal.modules.data.records import (
     MAX_JSON_BYTES, SCHEMA, SET_KIND_NAMES, class_names, _dict, entity_href, find_set, format_number, grid_sort_key,
     image_count_of, is_contained, lineage_href, _list, _number, package_images_for, plural, ref_hidden, review_note,
-    session_images, set_images, set_is_visible, short_date, split_counts, status_tags, status_word, _text, _when)
+    session_images, set_images, set_is_visible, short_date, split_counts, status_tags, status_word, _text, _when,
+    with_folder_note)
 from portal import upload_sessions as US
 from portal.modules.data.details import (
     acquisition_fields, dataset_images, evenly_spaced, field, grid_images, hide_private, present, replaced_by,
@@ -419,7 +420,7 @@ class Lineage:
             field("Classes", class_names(rec)),
             field("Created", short_date(_when(rec))),
             field("Note", _text(rec.get("note"))))
-        return nid, status_tags(rec), fields, specs, note
+        return nid, status_tags(rec), fields, specs, with_folder_note(note, rec)
 
     def listed_export(self, rec):
         """(id, listed stems) of the first Roboflow export this dataset links to (export / source / inputs) that the
@@ -509,7 +510,8 @@ class Lineage:
                          field("Image list", plural(listed, "image") if listed is not None else "not recorded"),
                          field("Made from export", hide_private(self.records, self.viewer, parent, "roboflow_export")
                                if parent else None, self.link("images", parent) if parent else None))
-        return nid, [("Roboflow export", "acc"), ("Labels: human, via Roboflow", "")], fields, specs, note
+        return (nid, [("Roboflow export", "acc"), ("Labels: human, via Roboflow", "")], fields, specs,
+                with_folder_note(note, rec))
 
     def same_sources_as_parent(self, parent, found, n_untraced) -> bool:
         """True when the parent export is visible to this viewer, has a readable image list, and its images give the
@@ -613,7 +615,7 @@ class Lineage:
             fields += present(field("Folder", _text(rec.get("local_folder"))))
         gap = _text(rec.get("acquisition_gap"))
         note = US.CARRIED_NOTE if US.acquisition_carried(rec) else             f"Acquisition details are not available: {gap}" if gap else None
-        return f"Session {nid}", status_tags(rec), fields, [], note
+        return f"Session {nid}", status_tags(rec), fields, [], with_folder_note(note, rec)
 
 
 def lineage_tree(records, viewer, kind, entity_id, root=None):

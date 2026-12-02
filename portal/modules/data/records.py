@@ -90,6 +90,24 @@ def _number(x):
     return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
 
 
+# Folder gone (round 19, #112): the registry importer kept a record's values from its last line because the folder
+# they come from (a session folder, a training export) is not on this machine, and said so in folder_gap.
+FOLDER_CARRIED = "kept from the last registry line"     # = registry/importers.py FOLDER_CARRIED (tied by a test)
+FOLDER_NOTE = "Values are from the last import; the folder they come from is not on this machine."
+
+
+def folder_carried(record) -> bool:
+    gap = _dict(record).get("folder_gap")
+    return isinstance(gap, str) and gap.endswith(FOLDER_CARRIED)
+
+
+def with_folder_note(note, record):
+    """A lineage step's note, plus FOLDER_NOTE when the record was carried (#112)."""
+    if not folder_carried(record):
+        return note
+    return f"{note} {FOLDER_NOTE}" if note else FOLDER_NOTE
+
+
 def format_number(x, decimals=2) -> str:
     x = _number(x)
     if x is None:

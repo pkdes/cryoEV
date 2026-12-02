@@ -131,6 +131,13 @@
    ],
    "pattern": "^[^/\\\\\\s]+_[A-Za-z0-9]+$",
    "description": "source tile of an upload / labeling copy (blind_NN)"
+  },
+  "folder_gap": {
+   "type": [
+    "string",
+    "null"
+   ],
+   "description": "Set when the image's session folder is not on this machine (round 19, #112) and fields its MANIFEST row gave were kept from the last registry line. Ends 'kept from the last registry line'"
   }
  },
  "required": [
