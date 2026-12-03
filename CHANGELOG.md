@@ -7,6 +7,12 @@ How to add an entry: put it at the top as `## YYYY-MM-DD HH:MM · Short title`, 
 **Components:** line (portal / review page / registry / CLI). When the review page changes, also bump `PAGE_VERSION`
 near the top of annotation/review_tool/index.html.
 
+## 2026-12-03 12:00 · Low conf right after drawing
+
+- **Low conf after Draw / Vertex:** after you finish an outline in Draw or Vertex, **◐ Low conf** (or **L**) now tags it straight away. Before, it did nothing until you switched to Select. Undo (**Z**) takes it back as before.
+- **Unchanged:** "Accept as low conf" on a model candidate still needs Select; while a Vertex outline is still open, L does nothing. The class chips in Draw still set the class of the next outline.
+- **Components:** review page (page 2026-12-03.1)
+
 ## 2026-12-01 12:00 · Import raw images from Box in the portal; group notes on Results
 
 - **Import from Box (Convert raw images):** people the admin has listed for Box import now see an "Import from Box" panel on Predict → Convert raw images. Enter or pick a Box folder, press List, open sub-folders (for example a grid folder) with a click, tick the grids, then "Pull from Box and convert". The portal copies the files from Box itself (nothing passes through your computer), checks them against Box, then starts the conversion.

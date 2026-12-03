@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>EV Label Review</title>
 <script>
-const PAGE_VERSION = "2026-11-20.1";  // bump on every change to this page (YYYY-MM-DD.n); the portal shows it, CHANGELOG.md says what changed
+const PAGE_VERSION = "2026-12-03.1";  // bump on every change to this page (YYYY-MM-DD.n); the portal shows it, CHANGELOG.md says what changed
 addEventListener("DOMContentLoaded", () => {  // small, in the header: "Review page <v> · what's new" (a link only inside the portal)
   const R = window.REVIEW_DATA;  // data.js has run by now (a parser-blocking script, before DOMContentLoaded)
   if (R && R.kind === "objects" && R.app === "evharmony" && R.mode !== "tree") return;  // r17g: eVHarmony is its own app: no CryoEV stamp
@@ -1668,9 +1668,10 @@ function rejectPred() {  // X / "Reject": a selected prediction is not an object
 // The tag is offered on counted objects only (labels, accepted candidates, drawn outlines); an unaccepted candidate
 // gets "Accept as low conf" instead: add:<cls> + the tag in one step, undone together. Turning the tag off on a Low
 // conf EV label also makes it EV (the class reads as EV + low conf). A keyless outline gets a key first (materialize).
-function toggleLow() {
-  if (!capOn("t") || !sel || mode !== "select") return;
-  if (sel.kind === "pr") return acceptLow();
+function toggleLow() {  // labels in any mode (L right after drawing, #36); a candidate needs Select; never mid-outline
+  if (!capOn("t") || !sel) return;
+  if (sel.kind === "pr") { if (mode === "select") acceptLow(); return; }
+  if (draft && draft.length) return;  // a Vertex outline in progress: L must not tag the previous selection
   if (sel.kind !== "gt" || !needWho(toggleLow)) return;
   const im = curImg(); pushUndo();
   const e = ensureEdit(im), g = selEdit(e); if (!g) return;
