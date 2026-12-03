@@ -304,7 +304,8 @@ pass through older pages, exports and imports untouched. A class change on anoth
   skip its cards (they come back when it is un-rejected); the spot check leaves it out. Its outlines stay.
 - **Image note** (✎ in the list, the text in the side panel). A note alone doesn't make the image "edited".
 - **Low conf tag** on the selected counted object (labels, accepted candidates, drawn outlines): **◐ Low conf** (**L**)
-  turns it on / off, with a note box under it. It is drawn as a solid amber double line plus a small "low conf" tag at
+  turns it on / off, with a note box under it. It works in any mode, so **L** right after finishing an outline in Draw
+  or Vertex tags the new outline without switching to Select (not while a Vertex outline is still open). It is drawn as a solid amber double line plus a small "low conf" tag at
   the top right, unlike the dashed / dotted flag halos (`lc` long grey dashes, `x` orange dots). On an unaccepted candidate the button reads **◐ Accept as low
   conf**: `p<k>` `add:<cls>` and `t:p<k>` `lowconf` in one step, undone together (Editor **Z**, card ↺). On cards the
   ◐ button (**L**) does the same, and lists in the key legend. A keyless legacy outline gets its key first.
@@ -644,7 +645,8 @@ python -m unittest discover -s annotation/tests -v
   (a note "no" is no removal, the COCO rule, `version.json`, a tag-only record).
 - `test_review_reject_lowconf_browser.py` (Playwright): the page against the HEAD server hides every new control and
   sends no new key; reject + note, badge, filter, counts, Quick check skipping; XSS strings inert; Accept as low conf
-  and its one-step undo (Editor and cards); the toggle and note, the Low conf EV alias; export -> import round trip;
+  and its one-step undo (Editor and cards); the toggle and note, the Low conf EV alias; L right after Draw / Vertex
+  (and not mid-outline); export -> import round trip;
   screenshots at 1280 / 390 / 360 px, light and dark.
 - `test_review_meta_groups.py` (round 12): tile names, `package_meta` (full conversion, missing / broken files,
   upload set, registry session, lab package, no paths), the routes and their key check, group reject / undo /

@@ -303,6 +303,62 @@ class LowConfTests(Base):
         labels = {g.get("id"): g for g in rs.effective_labels(self.image(f), self.srv.request("GET", "/api/edits")[1][f])}
         self.assertEqual(labels[105].get("note"), XSS)
 
+    def test_low_conf_right_after_draw_and_vertex(self):
+        """#36: L / ◐ tags a just-drawn outline without switching to Select; undo brings the tag back."""
+        f = "fixC_old.png"
+        page = self.open("&who=ann&mode=editor", **DESK)
+        self.go(page, f)
+        page.keyboard.press("d")
+        self.stroke(page, 0.2, 0.75, 15)
+        page.wait_for_function("__review.state().sel && __review.state().sel.kind === 'gt'")
+        key = self.state(page)["sel"]["key"]
+        self.assertTrue(key.startswith("n"), key)
+        page.keyboard.press("l")
+        self.synced(page)
+        self.assertEqual(self.state(page)["mode"], "draw")  # still drawing: no switch to Select
+        self.assertEqual(self.saved_dec(f)["t:" + key]["v"], "lowconf")
+        self.assertEqual(self.obj(page, f, src=key).get("low_conf"), True)
+        self.assertIn("on", page.get_attribute("#lowBtn", "class"))
+        page.click("#lowBtn")  # the side-panel button, still in Draw: off
+        self.synced(page)
+        self.assertIsNone(self.saved_dec(f)["t:" + key]["v"])
+        self.assertNotIn("low_conf", self.obj(page, f, src=key))
+        page.keyboard.press("z")  # undo: the tag is back
+        self.synced(page)
+        self.assertEqual(self.saved_dec(f)["t:" + key]["v"], "lowconf")
+        # Vertex: close a square, then L tags it
+        page.keyboard.press("v")
+        for x, y in [(0.8, 0.1), (0.9, 0.1), (0.9, 0.25), (0.8, 0.25)]:
+            page.mouse.click(*self.scr(page, x, y))
+        page.keyboard.press("Enter")
+        page.wait_for_function(f"__review.state().sel && __review.state().sel.key !== {json.dumps(key)}")
+        key2 = self.state(page)["sel"]["key"]
+        page.keyboard.press("l")
+        self.synced(page)
+        self.assertEqual(self.state(page)["mode"], "tap")
+        self.assertEqual(self.saved_dec(f)["t:" + key2]["v"], "lowconf")
+        self.check_js_equals_python(page)
+
+    def test_low_conf_key_ignored_mid_vertex_outline(self):
+        """L while a Vertex outline is still open does not tag the object selected before it."""
+        f = "fixC_old.png"
+        page = self.open("&who=ann&mode=editor", **DESK)
+        self.go(page, f)
+        self.click_obj(page, self.image(f)["gt"][1]["p"][0])
+        page.wait_for_function("__review.state().sel && __review.state().sel.key === 'g302'")
+        page.keyboard.press("v")
+        for x, y in [(0.8, 0.1), (0.9, 0.1), (0.9, 0.25)]:
+            page.mouse.click(*self.scr(page, x, y))
+        self.assertFalse(page.locator("#bClose").is_hidden())  # an outline is open
+        self.assertEqual(self.state(page)["sel"]["key"], "g302")  # control: the old selection is still there
+        page.keyboard.press("l")
+        self.settled(page)
+        self.assertNotIn("t:g302", self.saved_dec(f))
+        page.keyboard.press("Escape")  # outline dropped, back to Select, same selection
+        page.keyboard.press("l")  # control: L does tag it now
+        self.synced(page)
+        self.assertEqual(self.saved_dec(f)["t:g302"]["v"], "lowconf")
+
     def test_quick_check_accept_as_low_conf_and_rewind(self):
         f = "fixB_old.png"
         page = self.open("&who=phone&mode=cards", setup=as_prediction_package, **PHONE)
