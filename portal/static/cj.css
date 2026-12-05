@@ -456,6 +456,34 @@ a.cj-data-graph-node:focus-visible{outline:2px solid var(--acc);outline-offset:1
 }
 .cj-gallery-full{font-size:.8rem;font-weight:500}
 /* cj-gallery:end */
+/* cj-gallery-select: Select tiles mode (feedback #38). Outside the cj-gallery block on purpose: the report copies that block. */
+.cj-gallery-selecting .cj-gallery-stage{touch-action:none;cursor:crosshair;user-select:none;-webkit-user-select:none}
+.cj-gallery-selecting .cj-gallery-stage a,.cj-gallery-selecting .cj-gallery-stage img{-webkit-user-drag:none}
+.cj-gallery-selecting .cj-gallery-box,.cj-gallery-selecting .cj-gallery-tile{cursor:pointer}
+.cj-gallery-box.cj-gallery-sel{outline:3px solid var(--acc);outline-offset:-3px;background:rgb(255 255 255 / .28)}
+.cj-gallery-tile.cj-gallery-sel{outline:3px solid var(--acc);outline-offset:1px}
+.cj-gallery-box.cj-gallery-sel::after,.cj-gallery-tile.cj-gallery-sel::after{content:"\2713";position:absolute;left:3px;top:2px;
+  font-size:.75rem;font-weight:700;line-height:1;padding:1px 3px;border-radius:4px;background:var(--acc);color:#fff;pointer-events:none}
+.cj-gallery-lasso{position:absolute;z-index:3;border:2px dashed #fff;background:rgb(255 255 255 / .15);pointer-events:none;
+  box-shadow:0 0 0 1px #000}
+.cj-gallery-selall{padding:2px 10px;font-size:.8rem}
+.cj-gallery-selbar{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:40;display:flex;flex-wrap:wrap;
+  align-items:center;gap:6px 8px;max-width:calc(100vw - 24px);box-sizing:border-box;padding:8px 12px;background:var(--card);
+  color:var(--fg);border:1px solid var(--line);border-radius:12px;box-shadow:0 4px 18px rgb(0 0 0 / .28);font-size:.88rem}
+.cj-gallery-selbar[hidden]{display:none}
+.cj-gallery-selbar .cj-gallery-btn:disabled{opacity:.45;cursor:default}
+.cj-gallery-selbar .cj-gallery-btn[data-bulk="reject"]{border-color:var(--cj-rej);color:var(--cj-rej)}
+.cj-gallery-seln{font-weight:600}
+.cj-gallery-selst{color:var(--mut)}
+.cj-gallery-selst:empty{display:none}
+.cj-gallery-selecting{padding-bottom:110px}                 /* the page can scroll past the fixed bar */
+@media (max-width:640px){                                   /* phone: one slim strip along the bottom edge */
+  .cj-gallery-selbar{left:0;right:0;bottom:0;transform:none;max-width:none;border-radius:12px 12px 0 0;padding:6px 8px;
+    gap:4px 6px;justify-content:center;font-size:.8rem}
+  .cj-gallery-selbar .cj-gallery-btn{padding:5px 9px;font-size:.8rem}
+  .cj-gallery-seln{flex:1 0 100%;text-align:center}
+  .cj-gallery-selst{flex:1 0 100%;text-align:center}
+}
 /* cj-convset: conversion settings readout, Adjust settings panel, before/after preview (round 7 phase 2) */
 .cj-convset-box{margin:10px 0}
 .cj-convset-kv{margin:8px 0 4px}

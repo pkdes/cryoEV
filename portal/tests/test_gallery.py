@@ -910,6 +910,110 @@ class Browser(Base):
                     self.assertEqual(errors, [])
                     ctx.close()
 
+    def test_select_mode_bulk_marks(self):
+        """Feedback #38: Select tiles -> tap / Shift-tap / drag over the montage / Select all -> Reject in one go. Picking
+        never opens the viewer; Reject on an all-rejected pick clears it; filtered-out boxes can't be picked; a tile
+        whose save fails keeps its old mark and the page says so."""
+        cid = "20261204_f38f38"
+        make_conv(self.w.raw, cid, "alyssia")
+        origin = self.w.portal.origin
+
+        def state():
+            return json.loads(self.w.get("owner", f"/gallery/{cid}/api/state")[2])["state"]
+
+        def flags():
+            s = state()
+            return [s.get(n, {}).get("flag", "") for n in NAMES]
+
+        def wait_flags(want):
+            for _ in range(80):
+                got = flags()
+                if got == want:
+                    return
+                page.wait_for_timeout(100)
+            self.assertEqual(got, want)
+
+        fail = {"name": None}
+
+        def ev(route):
+            if fail["name"] and fail["name"] in (route.request.post_data or ""):
+                route.fulfill(status=500, content_type="application/json", body='{"error": "stub"}')
+            else:
+                route.continue_()
+
+        for width in (1280, 390):
+            with self.subTest(width=width):
+                for n in NAMES:                                                  # start from no marks
+                    self.w.post("owner", cid, {"k": n, "f": "flag", "v": ""})
+                ctx = self.browser.new_context(viewport={"width": width, "height": 900})
+                errors = []
+                ctx.route("**/api/event", ev)
+                page = ctx.new_page()
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                page.goto(f"{origin}/login?k={self.w.keys['owner']}")
+                page.goto(f"{origin}/gallery/{cid}/")
+                page.wait_for_load_state("networkidle")
+                view, bar = page.locator(".cj-gallery-view"), page.locator(".cj-gallery-selbar")
+                box = lambda i: page.locator(".cj-gallery-box").nth(i)               # noqa: E731
+                seln = lambda: page.locator(".cj-gallery-seln").inner_text()          # noqa: E731
+                self.assertFalse(page.locator("[data-select-all]").first.is_visible())
+                page.click("[data-select-mode]")
+                self.assertTrue(bar.is_visible())
+                self.assertTrue(page.locator("[data-select-all]").first.is_visible())
+                box(0).click()
+                box(1).click(modifiers=["Shift"])                                    # Shift: picks, no new window
+                self.assertEqual(len(ctx.pages), 1)
+                self.assertFalse(view.count() and view.is_visible())
+                self.assertEqual(seln(), "2 selected")
+                a, b = box(3).bounding_box(), box(5).bounding_box()                  # drag across the middle row
+                page.mouse.move(a["x"] + a["width"] / 2, a["y"] + a["height"] / 2)
+                page.mouse.down()
+                page.mouse.move(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2, steps=6)
+                page.mouse.up()
+                self.assertEqual(seln(), "5 selected")
+                self.assertEqual(page.locator(".cj-gallery-box.cj-gallery-sel").count(), 5)   # box 3 not toggled off by the click
+                page.screenshot(path=str(self.shots / f"gallery-select-{width}.png"))
+                page.click('.cj-gallery-selbar [data-bulk="reject"]')
+                wait_flags(["reject", "reject", "", "reject", "reject", "reject", "", "", ""])
+                page.wait_for_function("document.querySelector('.cj-gallery-seln').textContent.indexOf('selected') < 0")
+                self.assertIn("Rejected 5 tiles", page.locator(".cj-gallery-selst").inner_text())
+                self.assertIn("5 reject", page.locator(".cj-gallery-counts").inner_text())
+                page.screenshot(path=str(self.shots / f"gallery-select-rejected-{width}.png"))
+                box(0).click()                                                       # all picked are rejected: Reject clears
+                page.click('.cj-gallery-selbar [data-bulk="reject"]')
+                wait_flags(["", "reject", "", "reject", "reject", "reject", "", "", ""])
+                page.select_option('[data-filter="flag"]', "reject")                 # dimmed boxes can't be picked
+                s = page.locator(".cj-gallery-stage").bounding_box()
+                page.mouse.move(s["x"] + 2, s["y"] + 2)
+                page.mouse.down()
+                page.mouse.move(s["x"] + s["width"] - 2, s["y"] + s["height"] - 2, steps=6)
+                page.mouse.up()
+                self.assertEqual(seln(), "4 selected")
+                page.select_option('[data-filter="flag"]', "")
+                page.click(".cj-gallery-selbar >> text=Deselect")
+                page.click("[data-select-all]")
+                self.assertEqual(seln(), "9 selected")
+                page.click("[data-select-all]")                                      # again: unpicks the montage
+                self.assertNotIn("selected", seln())
+                fail["name"] = NAMES[8]                                              # one save fails
+                box(7).click()
+                box(8).click()
+                page.click('.cj-gallery-selbar [data-bulk="keep"]')
+                wait_flags(["", "reject", "", "reject", "reject", "reject", "", "keep", ""])
+                page.wait_for_function("document.getElementById('cj-gallery-msg').textContent.indexOf('not saved') >= 0")
+                self.assertEqual(page.locator(".cj-gallery-box").nth(8).get_attribute("data-flag"), "")
+                fail["name"] = None
+                box(2).click()
+                page.keyboard.press("Escape")                                        # clears the picks
+                self.assertNotIn("selected", seln())
+                page.keyboard.press("Escape")                                        # leaves select mode
+                self.assertFalse(bar.is_visible())
+                box(2).click()                                                       # the viewer opens again
+                self.assertTrue(view.is_visible())
+                page.keyboard.press("Escape")
+                self.assertEqual(errors, [])
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

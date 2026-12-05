@@ -4,6 +4,7 @@
 //   Viewer keys: left / right = previous / next, K keep, M maybe, R reject (again = clear), 0-5 stars, T reasons,
 //   N note, Esc close. Marks are saved one at a time (POST /gallery/<cid>/api/event); the server stamps who and when.
 //   The scalebar is drawn from the image's data-nm (nm per pixel of the image file).
+//   "Select tiles" (feedback #38): tap tiles / montage boxes, drag over a montage, or Select all, then mark them all at once.
 // - Report page: the Print button. Text from the server only ever goes in through textContent.
 (function () {
   'use strict';
@@ -109,6 +110,7 @@
     each('.cj-gallery-box', function (b) { b.classList.toggle('cj-gallery-dim', narrowed && !match(b)); });
     var rs = root.querySelector('[data-filter-reset]');
     if (rs) rs.hidden = !(filt.flag || filt.sample || filt.grid || filt.tag);
+    if (selMode && !busy) prunePicks();                 // a tile the filters now hide is no longer picked
   }
   each('[data-filter]', function (s) {
     s.addEventListener('change', function () { filt[s.dataset.filter] = s.value; applyFilters(); });
@@ -287,7 +289,177 @@
     if (view.note.value !== e.note) set(cur.dataset.cid, cur.dataset.k, 'note', view.note.value);
   }
 
+  // ---- select mode (feedback #38): pick several tiles (tap a box or a strip tile, drag over a montage, Select all),
+  //      then Reject / Maybe / Keep / Clear mark them in one go. Picking never opens the viewer. Each tile is still saved
+  //      as its own event (the same POST as the viewer), at most 4 in flight; a tile whose save fails is put back.
+  var selMode = false, picked = {}, busy = false, dragged = false, drag = null, sbar = null;
+  var selBtn = root.querySelector('[data-select-mode]');
+  var DONE = {reject: 'Rejected', maybe: 'Marked maybe:', keep: 'Kept', '': 'Cleared the mark on'};
+  function pid(cid, k) { return cid + '\n' + k; }
+  function pickable(cid, k) {                           // the strip tile is the truth: hidden there = filtered out
+    var t = findItem(cid, k);
+    return !!(t && t.dataset.kind === 't' && !t.hidden && !t.closest('[hidden]'));
+  }
+  function nPicked() { return Object.keys(picked).length; }
+  function setPick(cid, k, on) {
+    if (on && !pickable(cid, k)) return;
+    if (on) picked[pid(cid, k)] = {cid: cid, k: k}; else delete picked[pid(cid, k)];
+    sel2(cid, k).forEach(function (n) { n.classList.toggle('cj-gallery-sel', !!on); });
+  }
+  function clearPicks() {
+    Object.keys(picked).forEach(function (id) { setPick(picked[id].cid, picked[id].k, false); });
+    updateBar();
+  }
+  function prunePicks() {
+    Object.keys(picked).forEach(function (id) {
+      var p = picked[id]; if (!pickable(p.cid, p.k)) setPick(p.cid, p.k, false);
+    });
+    updateBar();
+  }
+  function buildBar() {
+    var b = el('div', 'cj-gallery-selbar'); b.hidden = true;
+    b.setAttribute('role', 'region'); b.setAttribute('aria-label', 'Selected tiles');
+    var n = el('span', 'cj-gallery-seln'); b.appendChild(n);
+    var btns = [];
+    [['reject', 'Reject'], ['maybe', 'Maybe'], ['keep', 'Keep'], ['', 'Clear mark']].forEach(function (x) {
+      var bt = el('button', 'cj-gallery-btn', x[1]); bt.type = 'button'; bt.dataset.bulk = x[0];
+      bt.addEventListener('click', function () { bulk(x[0]); });
+      b.appendChild(bt); btns.push(bt);
+    });
+    var des = el('button', 'cj-gallery-btn', 'Deselect'); des.type = 'button';
+    des.addEventListener('click', clearPicks); b.appendChild(des); btns.push(des);
+    var done = el('button', 'cj-gallery-btn', 'Done'); done.type = 'button';
+    done.addEventListener('click', function () { setMode(false); }); b.appendChild(done);
+    var st = el('span', 'cj-gallery-selst'); st.setAttribute('role', 'status'); b.appendChild(st);
+    document.body.appendChild(b);
+    return {root: b, n: n, btns: btns, st: st};
+  }
+  function updateBar() {
+    if (!sbar) return;
+    var n = nPicked();
+    sbar.root.hidden = !selMode;
+    sbar.n.textContent = n ? n + ' selected' : 'Tap or drag over tiles to select';
+    sbar.btns.forEach(function (b) { b.disabled = busy || !n; });
+  }
+  function setMode(on) {
+    selMode = !!on;
+    if (!selMode) clearPicks();
+    if (!sbar) sbar = buildBar();
+    root.classList.toggle('cj-gallery-selecting', selMode);
+    if (selBtn) selBtn.setAttribute('aria-pressed', String(selMode));
+    each('[data-select-all]', function (b) { b.hidden = !selMode; });
+    if (selMode) sbar.st.textContent = '';
+    updateBar();
+  }
+  if (selBtn) selBtn.addEventListener('click', function () { setMode(!selMode); });
+  each('[data-select-all]', function (b) {
+    b.addEventListener('click', function () {
+      var m = b.closest('.cj-gallery-mont'), list = [];
+      if (!m) return;
+      Array.prototype.forEach.call(m.querySelectorAll('.cj-gallery-tile'), function (t) {
+        if (pickable(t.dataset.cid, t.dataset.k)) list.push(t);
+      });
+      var all = list.length && list.every(function (t) { return picked[pid(t.dataset.cid, t.dataset.k)]; });
+      list.forEach(function (t) { setPick(t.dataset.cid, t.dataset.k, !all); });   // all picked already: unpick them
+      updateBar();
+    });
+  });
+  // One flag for every picked tile. Every picked tile already has this flag: the button clears it instead (so a second
+  // Reject undoes the first). Shown at once, saved per tile, put back per tile when its save fails; one repaint at the end.
+  function bulk(f) {
+    var list = Object.keys(picked).map(function (id) { return picked[id]; });
+    if (busy || !list.length) return;
+    var v = list.every(function (p) { return entry(p.cid, p.k).flag === f; }) ? '' : f;
+    busy = true; updateBar(); say(''); sbar.st.textContent = 'Saving ' + list.length + '…';
+    var jobs = list.map(function (p) {
+      var e = entry(p.cid, p.k), s = S[p.cid] || (S[p.cid] = {});
+      var job = {cid: p.cid, k: p.k, prev: e.flag};
+      if (!s[p.k]) s[p.k] = {flag: '', stars: 0, tags: [], note: ''};
+      s[p.k].flag = v; paint(p.cid, p.k);
+      return job;
+    });
+    recount();
+    var next = 0, ok = 0, bad = 0;
+    function one() {
+      if (next >= jobs.length) return Promise.resolve();
+      var j = jobs[next++];
+      return post(j.cid, j.k, 'flag', v).then(function (r) {
+        if (r.entry && r.entry.flag !== undefined) S[j.cid][j.k].flag = r.entry.flag;
+        ok++;
+      }, function () {
+        S[j.cid][j.k].flag = j.prev; bad++;
+      }).then(one);
+    }
+    var lanes = [];
+    for (var i = 0; i < Math.min(4, jobs.length); i++) lanes.push(one());
+    Promise.all(lanes).then(function () {
+      busy = false;
+      clearPicks();
+      paintAll();
+      sbar.st.textContent = DONE[v] + ' ' + ok + (ok === 1 ? ' tile.' : ' tiles.');
+      if (bad) say(bad + (bad === 1 ? ' tile was' : ' tiles were') + ' not saved and kept their old mark. Try again.');
+    });
+  }
+  // drag over a montage = pick every box the rectangle touches (adds to the picks)
+  function boxesIn(stage, r) {
+    return Array.prototype.filter.call(stage.querySelectorAll('.cj-gallery-box'), function (b) {
+      var q = b.getBoundingClientRect();
+      return q.right > r.left && q.left < r.right && q.bottom > r.top && q.top < r.bottom;
+    });
+  }
+  root.addEventListener('pointerdown', function (e) {
+    if (!selMode || busy || !e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    var stage = e.target.closest ? e.target.closest('.cj-gallery-stage') : null;
+    if (!stage || !root.contains(stage)) return;
+    if (e.pointerType === 'mouse') e.preventDefault();          // no native link / image drag, no text selection
+    drag = {stage: stage, x: e.clientX, y: e.clientY, id: e.pointerId, on: false, box: null};
+  });
+  root.addEventListener('pointermove', function (e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.on) {
+      if (dx * dx + dy * dy < 36) return;                       // 6 px: below that it is a tap / click
+      drag.on = true;
+      try { drag.stage.setPointerCapture(e.pointerId); } catch (err) { /* already released */ }
+      drag.box = el('div', 'cj-gallery-lasso'); drag.stage.appendChild(drag.box);
+    }
+    var s = drag.stage.getBoundingClientRect();
+    var x0 = Math.min(drag.x, e.clientX), y0 = Math.min(drag.y, e.clientY);
+    drag.box.style.left = (x0 - s.left) + 'px'; drag.box.style.top = (y0 - s.top) + 'px';
+    drag.box.style.width = Math.abs(dx) + 'px'; drag.box.style.height = Math.abs(dy) + 'px';
+  });
+  function endDrag(e, keep) {
+    if (!drag || e.pointerId !== drag.id) return;
+    var d = drag; drag = null;
+    if (!d.on) return;
+    if (d.box) d.box.remove();
+    dragged = true; setTimeout(function () { dragged = false; }, 0);   // eat the click that follows the drag
+    if (!keep) return;
+    var r = {left: Math.min(d.x, e.clientX), right: Math.max(d.x, e.clientX),
+             top: Math.min(d.y, e.clientY), bottom: Math.max(d.y, e.clientY)};
+    boxesIn(d.stage, r).forEach(function (b) { setPick(b.dataset.cid, b.dataset.k, true); });
+    updateBar();
+  }
+  root.addEventListener('pointerup', function (e) { endDrag(e, true); });
+  root.addEventListener('pointercancel', function (e) { endDrag(e, false); });
+  root.addEventListener('dragstart', function (e) { if (selMode) e.preventDefault(); });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || !selMode || (view && !view.root.hidden)) return;
+    e.preventDefault();
+    if (nPicked()) clearPicks(); else setMode(false);
+  });
+
   root.addEventListener('click', function (e) {
+    if (selMode) {                                      // before the modifier check: Shift-click must not open a window
+      var t = e.target.closest ? e.target.closest('a[data-k]') : null;
+      if (dragged) { e.preventDefault(); dragged = false; return; }
+      if (t && root.contains(t) && t.dataset.kind === 't') {
+        e.preventDefault();
+        if (!busy && !e.button) { setPick(t.dataset.cid, t.dataset.k, !picked[pid(t.dataset.cid, t.dataset.k)]); updateBar(); }
+        return;
+      }
+      if (t && t.classList.contains('cj-gallery-mimg')) { e.preventDefault(); return; }   // the montage behind the boxes
+    }
     if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
     var a = e.target.closest ? e.target.closest('a[data-k]') : null;
     if (!a || !root.contains(a)) return;

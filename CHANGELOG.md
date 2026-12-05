@@ -7,6 +7,14 @@ How to add an entry: put it at the top as `## YYYY-MM-DD HH:MM · Short title`, 
 **Components:** line (portal / review page / registry / CLI). When the review page changes, also bump `PAGE_VERSION`
 near the top of annotation/review_tool/index.html.
 
+## 2026-12-04 17:30 · Gallery: mark many tiles at once
+
+- **Select tiles** (gallery filter bar): tap tiles or montage regions to pick them, **drag over a montage** to pick every region the rectangle touches, or use **Select all** on a montage. Then **Reject**, **Maybe**, **Keep** or **Clear mark** marks them all in one go.
+- **Reject again** on tiles that are all already rejected clears them, so a mistaken click is easy to undo.
+- Each tile is saved as before. If one doesn't save, it keeps its old mark and the page says how many weren't saved.
+- Tiles hidden by the Mark / Reason filters can't be picked. **Esc** clears the picks, a second Esc (or **Done**) leaves Select mode. Clicking a tile outside Select mode opens the full-size view as before.
+- **Components:** portal (gallery)
+
 ## 2026-12-03 12:00 · Low conf right after drawing
 
 - **Low conf after Draw / Vertex:** after you finish an outline in Draw or Vertex, **◐ Low conf** (or **L**) now tags it straight away. Before, it did nothing until you switched to Select. Undo (**Z**) takes it back as before.
