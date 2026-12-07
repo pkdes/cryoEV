@@ -535,6 +535,11 @@ a.cj-data-graph-node:focus-visible{outline:2px solid var(--acc);outline-offset:1
 .cj-fbt details summary{cursor:pointer}
 .cj-fbt .cj-feedback-acts{margin:6px 0}
 .cj-fbt td.cj-fbt-text{min-width:16em;overflow-wrap:anywhere}
+.cj-fbt td.cj-fbt-reply{min-width:14em}
+.cj-fbt td.cj-fbt-reply textarea{min-width:12em}
+/* All reports: the table may use the whole window, not the forms' 760 px (feedback #29, #35) */
+.cj-main:has(.cj-feedback-wide){max-width:none}
+.cj-feedback.cj-feedback-wide{max-width:none}
 /* cj-feedback-table:end */
 
 /* ---- cj-vis-*: readable titles, ids underneath, waiting-on lists, review-package progress (Data, Jobs) ---- */

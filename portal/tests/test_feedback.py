@@ -213,6 +213,23 @@ class PortalTests(unittest.TestCase):
         self.assertIn("text-of-bas2-BBB", f)
         self.assertNotIn("text-of-bas-AAA", f)
 
+    def test_all_reports_page_is_wide_forms_are_not(self):
+        """Feedback #29/#35: the All reports table may use the whole window; the reply column keeps a minimum width.
+        Control: the report form and My reports keep the 760 px column."""
+        w = self.w
+        w.req("basic", "POST", "/feedback/", form({"kind": "bug", "text": "wide-check"}))
+        st, allp = w.get("admin", "/feedback/all")
+        self.assertEqual(st, 200)
+        self.assertIn('class="cj-feedback cj-feedback-wide"', allp)
+        self.assertIn('<td class="cj-fbt-reply">', allp)
+        for who, path in (("basic", "/feedback/"), ("admin", "/feedback/")):
+            self.assertNotIn("cj-feedback-wide", w.get(who, path)[1])
+        css = (Path(__file__).resolve().parents[1] / "static" / "cj.css").read_text(encoding="utf-8")
+        block = css.split("/* cj-feedback-table:begin */")[1].split("/* cj-feedback-table:end */")[0]
+        for rule in (".cj-main:has(.cj-feedback-wide){max-width:none}", ".cj-feedback.cj-feedback-wide{max-width:none}",
+                     ".cj-fbt td.cj-fbt-reply{min-width:14em}"):
+            self.assertIn(rule, block)
+
     def test_cross_origin_post_refused(self):
         w = self.w
         n0 = len(FS.read_all(FS.feedback_path(w.env.state)))

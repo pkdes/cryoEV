@@ -104,8 +104,10 @@ def routes(ctx) -> list:
     def me(request: Request) -> str:
         return str(ctx.user(request).get("id"))
 
-    def show(request, title, content, status=200):
-        r = ctx.page(request, title, f'<div class="cj-feedback">{content}</div>', active="feedback")
+    def show(request, title, content, status=200, wide=False):
+        # wide: the admin's All reports table uses the whole window (feedback #29, #35), the forms keep 760 px
+        cls = "cj-feedback cj-feedback-wide" if wide else "cj-feedback"
+        r = ctx.page(request, title, f'<div class="{cls}">{content}</div>', active="feedback")
         r.status_code = status
         return r
 
@@ -205,7 +207,7 @@ def routes(ctx) -> list:
             page_cell = f'<code>{esc(r["page"])}</code>' if r["page"] else ""
             trs.append(f'<tr id="r{r["id"]}"><td>{r["id"]}</td><td>{esc(r["who"])}</td><td>{local_time(r["t"])}</td>'
                        f'<td>{esc(KIND_WORD.get(r["kind"], r["kind"]))}</td><td>{page_cell}</td>'
-                       f'<td class="cj-fbt-text">{what}</td><td>{st}</td><td>{rp}</td></tr>')
+                       f'<td class="cj-fbt-text">{what}</td><td>{st}</td><td class="cj-fbt-reply">{rp}</td></tr>')
         head = "".join(f"<th scope=\"col\">{h}</th>" for h in
                        ("#", "From", "When", "Type", "Page", "What they wrote", "Status", "Reply"))
         return (f'<div class="cj-fbt-wrap" tabindex="0" role="region" aria-label="All reports">'
@@ -290,7 +292,7 @@ def routes(ctx) -> list:
         newnote = (f'<p class="cj-feedback-meta cj-feedback-admin-note">{n_new} new report{"" if n_new == 1 else "s"} '
                    f'from everyone.</p>') if n_new else ""
         return show(request, "All feedback",
-                    f'<h1>All reports</h1>{sub(request, "all")}{flash(request)}{newnote}{flt}{cards}')
+                    f'<h1>All reports</h1>{sub(request, "all")}{flash(request)}{newnote}{flt}{cards}', wide=True)
 
     async def admin_action(request: Request, what: str):
         if not is_admin(request):
