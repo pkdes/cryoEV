@@ -230,6 +230,7 @@ def lab_graph(records, viewer: Viewer, root, focus=None, extra=None) -> dict:
 
 
 ITEM_DOWNSTREAM_MAX = 150           # descendants in one item graph; past it a link to the lab graph (no count)
+ITEM_STOP_ROLES = frozenset({"predictions"})    # "made by this model": the model is shown, its own lineage is not
 
 
 def item_graph(g: dict, skip=frozenset()) -> dict:
@@ -240,17 +241,20 @@ def item_graph(g: dict, skip=frozenset()) -> dict:
     Node payloads are copied as they are; edges, `part` and `focus` are remapped to the slice's indices (a part whose
     parent is outside the slice -> -1). An unknown or hidden focus (focus None) gives an empty graph.
     skip: (from, to) pairs the walk does not follow (source_graph: another session's analyses); such an edge is still
-    drawn when both its ends are in the slice."""
+    drawn when both its ends are in the slice.
+    ITEM_STOP_ROLES (feedback #32, TODO #127): a parent reached over such an edge (the model that made a prediction
+    set / package / revise job) is kept but not climbed from, so the model's training chain stays out. The rule is per
+    edge: the same node reached over any other edge is climbed as usual."""
     nodes, edges, f = g["nodes"], g["edges"], g.get("focus")
     out = {"schema": g["schema"], "scope": "item", "cols": [], "nodes": [], "edges": [], "focus": None,
            "more": False, "error": g.get("error")}
     if f is None:
         return out
     up, down, kids = {}, {}, {}
-    for a, b, _ in edges:
+    for a, b, role in edges:
         if (a, b) in skip:
             continue
-        up.setdefault(b, []).append(a)
+        up.setdefault(b, []).append((a, role in ITEM_STOP_ROLES))
         down.setdefault(a, []).append(b)
     def pof(i):                                             # the package a part belongs to, else -1 (never itself)
         p = nodes[i]["part"]
@@ -260,17 +264,18 @@ def item_graph(g: dict, skip=frozenset()) -> dict:
         if pof(i) >= 0:
             kids.setdefault(pof(i), []).append(i)
 
-    def parents(i):
-        return up.get(i, []) + ([pof(i)] if pof(i) >= 0 else [])
+    def parents(i):                                         # (parent, stop here)
+        return up.get(i, []) + ([(pof(i), False)] if pof(i) >= 0 else [])
 
     def children(i):
         return down.get(i, []) + kids.get(i, [])
 
-    keep, queue = {f}, [f]
+    keep, climbed, queue = {f}, {f}, [f]
     for i in queue:                                         # ancestors: uncapped
-        for j in parents(i):
-            if j not in keep:
-                keep.add(j)
+        for j, stop in parents(i):
+            keep.add(j)
+            if not stop and j not in climbed:
+                climbed.add(j)
                 queue.append(j)
     seen, queue, n_down = {f}, [f], 0
     for i in queue:                                         # descendants: breadth first, capped; an ancestor that
@@ -580,3 +585,59 @@ def source_graph(records, viewer: Viewer, root, focus) -> dict:
             "edges": g["edges"] + [[a, b, role] for (a, b), role in added.items()], "focus": focus_i,
             "error": g["error"]}
     return item_graph(full, frozenset(skip))
+
+
+ANALYSIS_ENTITIES = ("prediction_set", "review_package")
+
+
+def analysis_graph(records, viewer: Viewer, root, focus) -> dict:
+    """The Graph of a prediction set's or prediction package's Lineage page (feedback #32, TODO #127): item_graph of the
+    lab graph plus where the set's images came from, which the lab graph does not know (History links a session only
+    through an export's image list): the set's source session (registry source.session) and, when the viewer may see
+    it, the conversion it ran on (analysis_conversion) -> session -> conversion -> set, else session -> set. A focus
+    that is not an analysis, or a set with no session (uploads), gives plain item_graph."""
+    extra: dict = {}
+    g = lab_graph(records, viewer, root, focus, extra)
+    f = g.get("focus")
+    if f is None or "keys" not in extra:
+        return item_graph(g)
+    keys = extra["keys"]
+    sl = source_links(root, extra["base"], extra["drop"])
+    set_id = sl["analysis"].get(keys[f])
+    sid = _text(_dict(_dict(records["prediction_set"].get(set_id)).get("source")).get("session")) if set_id else None
+    set_i = {k: i for i, k in enumerate(keys)}.get("prediction_set|" + str(set_id))
+    if not sid or sid not in records["session"]:
+        return item_graph(g)
+    quotes = hidden_matcher(extra["hidden_ids"])
+    nodes = g["nodes"]                                      # fresh dicts per call: shifting the columns is safe
+    for n in nodes:
+        if n["col"] >= SOURCE_AT:
+            n["col"] += len(SOURCE_COLS)
+    i = keys.index("session|" + sid) if "session|" + sid in keys else None
+    if i is None:
+        nodes.append(session_box(records, sid, quotes))
+        i = len(nodes) - 1
+    else:
+        nodes[i]["hist"] = 0
+    target = set_i if set_i is not None else f
+    added = []
+    cid = analysis_conversion(set_id)
+    if cid and viewer.cfg is not None:
+        for c in US.visible_conversions(viewer.cfg, records["session"][sid], viewer.user or {}, viewer.can_see):
+            if c["id"] == cid:
+                n_tiles = _number(c.get("n_tiles"))
+                nodes.append(source_node("upload", cid, "Grids and uploads",
+                                         sub=plural(int(n_tiles), "tile") if n_tiles is not None else "",
+                                         url=c["href"]))
+                added += [[i, len(nodes) - 1, SOURCE_ROLES["upload"]],
+                          [len(nodes) - 1, target, SOURCE_ROLES["analysed"]]]
+                break
+    if not added:
+        added = [[i, target, SOURCE_ROLES["analysed"]]]
+    if set_i is not None and set_i != f:                    # a package records its set as prediction_set or base;
+        added.append([set_i, f, "base"])                    # History draws only base: the same edge either way
+    have = {(a, b) for a, b, _ in g["edges"]}
+    full = {"schema": g["schema"], "cols": g["cols"][:SOURCE_AT] + list(SOURCE_COLS) + g["cols"][SOURCE_AT:],
+            "nodes": nodes, "edges": g["edges"] + [e for e in added if (e[0], e[1]) not in have], "focus": f,
+            "error": g["error"]}
+    return item_graph(full)
