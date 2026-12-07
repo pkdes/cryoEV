@@ -27,6 +27,12 @@ Reviews module (CryoEV portal, all roles; round 13, the Reviews hub): every revi
                                          no line for the set or the closer is not in people.json). One audit line
                                          "object set closed" {registry}. 303 to the hub with a flash. Self-logged:
                                          portal/app.py SELF_LOGGED (PM)
+    POST /reviews/<id>/done              (#99d, feedback #34, 12-07) Mark done: a prediction / label-set review's owner
+    POST /reviews/<id>/reopen            or an admin (resolve(); others the hub's 404), t (form token), never bearer.
+                                         mark_done(): a registry status line "reviewed" (note "marked done") or, for
+                                         one marked done, back to "in_review" (note "reopened"); never `closed`
+                                         (object sets only: it lifts blinding). One audit line "review marked done" /
+                                         "review reopened" {registry}. 303 to the hub with a flash. Self-logged.
     GET  /reviews/<id>/export.csv        an object set's answers (round 14, contract C4: annotation/object_set.export,
     GET  /reviews/<id>/export.json       csv / COCO with attributes): admins and the set's maker; anyone who may open it
                                          only once the set is closed (closed: true, or a registry status past review).
@@ -670,6 +676,57 @@ def same_name(typed, title) -> bool:
     return bool(norm(title)) and norm(typed) == norm(title)
 
 
+DONE_KINDS = ("prediction", "label_review")          # #99d: Mark done / Reopen (object sets close instead: blinding)
+DONE_NOTE, REOPEN_NOTE = "marked done", "reopened"
+
+
+def mark_done(reg, pkg_id: str, who: str, reopen: bool = False) -> str:
+    """#99d (feedback #34): finish a prediction / label-set review without deciding every image, or reopen one that
+    was marked done. A registry status line: "reviewed" (note "marked done") or back to "in_review" (note
+    "reopened"), status_by = the person (via None). Never `closed` (that is object sets' and lifts blinding).
+    -> "written", or why not: "no registry", "not in the registry", "not in people.json", "already done",
+    "not marked done". Never raises."""
+    if not reg:
+        return "no registry"
+    try:
+        from registry import store
+        cur = store.current("review_package", Path(reg)).get(pkg_id)
+        if cur is None:
+            return "not in the registry"
+        if who not in store.roster():
+            return "not in people.json"
+        if reopen and not marked_done(cur):
+            return "not marked done"
+        if not reopen and cur.get("status") in ("reviewed", "applied") and cur.get("status_by"):
+            return "already done"
+        store.set_status(pkg_id, "in_review" if reopen else "reviewed", who, root=Path(reg), via=None,
+                         note=REOPEN_NOTE if reopen else DONE_NOTE)
+        return "written"
+    except Exception as e:                              # noqa: BLE001
+        return f"not written ({type(e).__name__})"
+
+
+def marked_done(reg_line) -> bool:
+    """A registry line whose explicit status is "reviewed" from Mark done (its note), so Reopen applies."""
+    return (isinstance(reg_line, dict) and reg_line.get("status") == "reviewed" and bool(reg_line.get("status_by"))
+            and reg_line.get("note") == DONE_NOTE)
+
+
+def done_form(r, token_html) -> str:
+    """The hub row's Mark done / Reopen button (owner or admin: can_assign; prediction / label set rows only)."""
+    if not token_html or r.get("kind") not in DONE_KINDS or not r.get("can_assign") or r.get("blind"):
+        return ""
+    if r.get("marked_done"):
+        what, label, tip = "reopen", "Reopen", "Back to In progress; it shows under Needs your review again"
+    elif r.get("status") in ("not_started", "in_progress"):
+        what, label, tip = "done", "Mark done", ("Finish this review now, without deciding every image. "
+                                                 "It moves to Finished for everyone.")
+    else:
+        return ""
+    return (f'<form class="cj-rv-doneform" method="post" action="{PREFIX}/{esc(r["id"])}/{what}">{token_html}'
+            f'<button type="submit" class="cj-rv-done" title="{esc(tip)}">{label}</button></form>')
+
+
 def render_close(pkg_id, title, meta, token_html, error="", tree=False) -> str:
     """The Close set dialog (maker or admin). Closed: who closed it and when, no form."""
     act = f"{PREFIX}/{esc(pkg_id)}/close"
@@ -785,6 +842,9 @@ STYLE = """<style>
 @media (min-width:900px){.cj-rv-row{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,1fr) minmax(0,1.2fr)
   minmax(0,1.2fr) minmax(0,.8fr) minmax(0,.8fr) 6.5rem}.cj-rv-c7{margin-left:0;justify-self:end}}
 .cj-rv-closed{border-style:solid;color:var(--fg)}
+.cj-rv-doneform{display:inline;margin:0}
+.cj-rv-done{padding:2px 8px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--acc);
+  font:inherit;font-size:.8rem;cursor:pointer}
 .cj-rv-dlg{max-width:560px;background:var(--card);border:1px solid var(--line);border-radius:12px;display:flex;
   flex-direction:column;gap:14px;padding:18px;box-shadow:0 8px 24px var(--cj-shadow)}
 .cj-rv-dlg h1{font-size:1.3rem;overflow-wrap:anywhere}
@@ -915,7 +975,7 @@ def _obj_tags(r) -> str:
             + ('<span class="cj-rv-tag cj-rv-closed">closed</span>' if r.get("closed") else ""))
 
 
-def _row_html(r) -> str:
+def _row_html(r, token_html="") -> str:
     kind, blind = r["kind"], r["blind"]
     tags = ('<span class="cj-rv-tag">blind</span>' if blind else "") + \
         ('<span class="cj-rv-lab">lab network only</span>' if kind == "sandbox" else "") + _obj_tags(r)
@@ -945,7 +1005,7 @@ def _row_html(r) -> str:
             f'<div class="cj-rv-c2"><span>{esc(owner)}</span>{via}</div>'
             f'<div class="cj-rv-c3"><span>{esc(revs)}</span>{assign}</div>'
             f'<div class="cj-rv-c4">{_bar(r) if kind != "sandbox" else ""}{"" if blind else by_sample_html(r)}</div>'
-            f'<div class="cj-rv-c5">{esc(last)}</div><div class="cj-rv-c6">{_status_pill(r)}</div>'
+            f'<div class="cj-rv-c5">{esc(last)}</div><div class="cj-rv-c6">{_status_pill(r)}{done_form(r, token_html)}</div>'
             f'<div class="cj-rv-c7"><a class="cj-rv-btn2" href="{esc(_open_href(r))}">{esc(label)}</a></div></div>')
 
 
@@ -966,7 +1026,7 @@ def _link(base_q: str, pairs) -> str:
     return f"{PREFIX}/" + (f"?{q}" if q else "")
 
 
-def render_hub(rows, *, user, params, flash_html="") -> str:
+def render_hub(rows, *, user, params, flash_html="", token_html="") -> str:
     """The hub's HTML (escaped). rows = review_index.list_reviews(...) for this viewer (already Mine/All scoped)."""
     from portal import listing
     from portal import review_index as RI
@@ -1045,7 +1105,7 @@ def render_hub(rows, *, user, params, flash_html="") -> str:
         if label:
             body.append(f'<div class="cj-rv-grp">{esc(label)} <span class="cj-rv-n">· {len(g)} '
                         f'review{"" if len(g) == 1 else "s"}</span></div>')
-        body.extend(_row_html(r) for r in g)
+        body.extend(_row_html(r, token_html) for r in g)
     if not shown:
         body.append('<div class="cj-rv-empty">No reviews match these filters.</div>')
     out.append(f'<div class="cj-rv-list">{"".join(body)}</div>')
@@ -1166,7 +1226,8 @@ def routes(ctx) -> list:
         rows = rows_for(request, show_all=user.get("role") == "admin" and params.get("show") != "mine")   # #99b
         text = AD.flash_take(AD.binding(request), params.get("f"))
         flash = f'<p class="cj-rv-note" role="status">{esc(text)}</p>' if text else ""
-        return show(request, "Reviews", render_hub(rows, user=user, params=params, flash_html=flash))
+        return show(request, "Reviews", render_hub(rows, user=user, params=params, flash_html=flash,
+                                                   token_html=AD.hidden_token(token(request))))
 
     def go(request: Request):
         pid = request.path_params.get("pkg_id", "")
@@ -1350,6 +1411,54 @@ def routes(ctx) -> list:
                 break
         return await run_in_threadpool(close_run, request, bytes(buf), too_big, ctype)
 
+    def done_run(request, body, too_big, ctype, reopen):
+        """#99d Mark done / Reopen POST (a worker thread: the registry append never runs on the event loop). The
+        package's owner or an admin (resolve()), prediction / label-set reviews only; never an agent token."""
+        hit = resolve(request)
+        if hit is None or RI.kind_of(hit[0].name, hit[1], hit[0]) not in DONE_KINDS:
+            return missing(request)
+        if request.scope.get("cj_auth") == "bearer":
+            return show(request, "Reviews", '<p class="cj-card">Not with an agent token.</p>', 403)
+        if too_big or ctype != "application/x-www-form-urlencoded":
+            return show(request, "Reviews", '<p class="cj-card">Send the form from the Reviews page.</p>', 400)
+        try:
+            form = parse_qs(body.decode("utf-8"), max_num_fields=10)
+        except (UnicodeDecodeError, ValueError):
+            form = {}
+        if not hmac.compare_digest((form.get("t") or [""])[0].encode(), token(request).encode()):
+            return show(request, "Reviews", '<p class="cj-card">This page is out of date. Reload Reviews and try '
+                        f'again.</p><p><a href="{PREFIX}/">All reviews</a></p>', 403)
+        pid, who = hit[0].name, ctx.user(request).get("id")
+        got = mark_done(getattr(ctx.cfg, "registry", None), pid, who, reopen=reopen)
+        PA.event(ctx.cfg.state_dir, request, "review reopened" if reopen else "review marked done", pid,
+                 {"registry": got})
+        title = hit[1].get("title") or pid
+        if got == "written":
+            text = (f"Reopened {title}: it is In progress again." if reopen else
+                    f"Marked {title} done. It is Finished for everyone; Reopen undoes it.")
+        else:
+            text = f"{title} was not changed ({got})."
+        tok = AD.flash_put(AD.binding(request), text)
+        return RedirectResponse(f"{PREFIX}/?f={quote(tok)}", status_code=303)
+
+    async def read_small(request):
+        ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+        buf, too_big = bytearray(), False
+        async for chunk in request.stream():
+            buf += chunk
+            if len(buf) > MAX_FORM:
+                too_big = True
+                break
+        return bytes(buf), too_big, ctype
+
+    async def done_post(request: Request):
+        body, too_big, ctype = await read_small(request)
+        return await run_in_threadpool(done_run, request, body, too_big, ctype, False)
+
+    async def reopen_post(request: Request):
+        body, too_big, ctype = await read_small(request)
+        return await run_in_threadpool(done_run, request, body, too_big, ctype, True)
+
     async def export_csv(request: Request):
         return await run_in_threadpool(export_run, request, "csv")
 
@@ -1362,5 +1471,7 @@ def routes(ctx) -> list:
             Route(PREFIX + "/{pkg_id}/export.json", export_json, methods=["GET"]),
             Route(PREFIX + "/{pkg_id}/close", close_get, methods=["GET"]),
             Route(PREFIX + "/{pkg_id}/close", close_post, methods=["POST"]),
+            Route(PREFIX + "/{pkg_id}/done", done_post, methods=["POST"]),
+            Route(PREFIX + "/{pkg_id}/reopen", reopen_post, methods=["POST"]),
             Route(PREFIX + "/{pkg_id}/reviewers", reviewers_get, methods=["GET"]),
             Route(PREFIX + "/{pkg_id}/reviewers", reviewers_post, methods=["POST"])]

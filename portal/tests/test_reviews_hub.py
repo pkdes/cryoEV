@@ -257,6 +257,25 @@ class Hub(unittest.TestCase):
         self.assertNotIn(PC, bas)
         self.assertEqual(self.get("/reviews/?show=mine", "bas")[2].count("/reviews/go/"), bas.count("/reviews/go/"))
 
+    def test_mark_done_route_permissions(self):
+        """#99d over HTTP: the owner gets the button on their own row; someone else's POST is the hub's 404; a bad
+        token is 403; a package the registry has no line for changes nothing and says why (flash)."""
+        _, _, bas = self.get("/reviews/", "bas")
+        self.assertIn(f'action="/reviews/{PA_}/done"', bas)
+        self.assertNotIn(f'action="/reviews/{PB}/done"', bas)              # a reviewer, not the owner
+        tok = TOKEN_RE.search(bas.split(f'action="/reviews/{PA_}/done"', 1)[1]).group(1)
+        def send(who, pid, t, what="done"):
+            hdr = {**T.cookie(self.tok[who]), "Content-Type": FORM, "Origin": self.p.origin}
+            return T.request(self.p.port, "POST", f"/reviews/{pid}/{what}", hdr, urlencode([("t", t)]).encode())
+        self.assertEqual(send("other", PA_, tok)[0], 404)
+        self.assertEqual(send("bas", PA_, "0" * 40)[0], 403)
+        st, h, _ = send("bas", PA_, tok)
+        self.assertEqual(st, 303)
+        _, _, after = self.get(T.hget(h, "location"), "bas")
+        self.assertIn(f"{PA_} was not changed (not in the registry).", after)   # the temp registry has no line
+        _, _, adm = self.get("/reviews/", "admin")
+        self.assertIn(f'action="/reviews/{PC}/done"', adm)                 # an admin: anyone's
+
     def test_needs_more_link(self):
         rows = [{"id": f"pred_ps_20261112_{i:06x}", "kind": "prediction", "title": f"T{i}", "made_from": "", "owner": "bas",
                  "reviewers": [], "role": "yours", "status": "not_started", "cards": 3, "decided": 0, "n_images": 1,
@@ -434,3 +453,52 @@ class Hub(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarkDone(unittest.TestCase):
+    """#99d (feedback #34): Mark done / Reopen write registry status lines only; never `closed`."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="cj_done_"))
+        self.reg = T.TK.write_registry(self.tmp / "registry", samples=True)
+        self.pid = "prelipo_v5F5_review_v2"                       # a sample review_package line (status in_review)
+        self.env = self.enterContext(T.TK.env_patch())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def line(self):
+        from registry import store
+        return store.current("review_package", self.reg)[self.pid]
+
+    def test_done_then_reopen_known_answers(self):
+        who = sorted(__import__("registry.store", fromlist=["roster"]).roster())[0]
+        self.assertFalse(REV.marked_done(self.line()))
+        self.assertEqual(REV.mark_done(self.reg, self.pid, who, reopen=True), "not marked done")   # nothing to undo
+        self.assertEqual(REV.mark_done(self.reg, self.pid, who), "written")
+        ln = self.line()
+        self.assertEqual((ln["status"], ln["status_by"], ln["note"]), ("reviewed", who, "marked done"))
+        self.assertNotIn("status_via", ln)                             # a person, never the agent
+        self.assertNotIn("closed", ln)
+        self.assertTrue(REV.marked_done(ln))
+        self.assertEqual(REV.mark_done(self.reg, self.pid, who), "already done")
+        self.assertEqual(REV.mark_done(self.reg, self.pid, who, reopen=True), "written")
+        ln = self.line()
+        self.assertEqual((ln["status"], ln["note"]), ("in_review", "reopened"))
+        self.assertFalse(REV.marked_done(ln))
+
+    def test_refusals(self):
+        self.assertEqual(REV.mark_done(None, self.pid, "pujan"), "no registry")
+        self.assertEqual(REV.mark_done(self.reg, "pred_ps_20990101_none00", "pujan"), "not in the registry")
+        self.assertEqual(REV.mark_done(self.reg, self.pid, "nobody_xyz"), "not in people.json")
+        self.assertEqual(self.line()["status"], "in_review")           # control: nothing was written
+
+    def test_button_only_for_owner_or_admin_rows_of_the_right_kind(self):
+        base = {"id": "pred_ps_x", "kind": "prediction", "can_assign": True, "blind": False, "status": "in_progress",
+                "marked_done": False}
+        tok = '<input type="hidden" name="t" value="' + "a" * 40 + '">'
+        self.assertIn("/reviews/pred_ps_x/done", REV.done_form(base, tok))
+        self.assertIn("/reviews/pred_ps_x/reopen", REV.done_form(dict(base, status="finished", marked_done=True), tok))
+        for r in (dict(base, can_assign=False), dict(base, kind="objects"), dict(base, kind="audit", blind=True),
+                  dict(base, kind="sandbox"), dict(base, status="applied"), dict(base, status="finished")):
+            self.assertEqual(REV.done_form(r, tok), "", r)
+        self.assertEqual(REV.done_form(base, ""), "")                    # no token, no form

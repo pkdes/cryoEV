@@ -30,6 +30,7 @@ and B1's hub call it):
           facets      portal.listing.facets(...) for prediction rows, else {} (B2's helper)
           images_reviewed  images marked Reviewed (prediction / label-set rows; #99c), else None
           by_sample   [[sample, reviewed, images], ...] for those rows, else []
+          marked_done bool: the registry's explicit "reviewed" came from Mark done (#99d), so Reopen applies
           tree        (round 15) bool: a whole-tree object set (data.js mode "tree", or review_package.json mode)
           closed      (round 15) bool: an object set that is closed (review_package.json closed: true, or an
                       explicit registry status past review: reviews.object_set_closed); its status is "finished"
@@ -74,7 +75,7 @@ REGISTRY_STATUS = {"built": "not_started", "in_review": "in_progress", "reviewed
                    "superseded": "finished", "abandoned": "finished"}
 FIELDS = ("id", "kind", "title", "made_from", "owner", "reviewers", "role", "status", "cards", "decided", "n_images",
           "last", "open_url", "go_url", "mode", "needs_you", "can_assign", "blind", "via", "facets", "tree", "closed",
-          "images_reviewed", "by_sample")
+          "images_reviewed", "by_sample", "marked_done")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 OBJECTS_PREFIX = "pred_obj_"   # contract C4: an object set's folder (served like any pred_ package)
 
@@ -302,6 +303,7 @@ def _row(d: Path, meta: dict, *, user, records, applied, proot, core: bool, hidd
         "blind": blind, "via": None if blind else via, "facets": facets, "tree": bool(tree), "closed": bool(closed),
         "images_reviewed": prog["reviewed"] if prog else None,
         "by_sample": [list(x) for x in prog["by_sample"]] if prog else [],
+        "marked_done": REV.marked_done(reg),
     }
 
 
@@ -329,7 +331,8 @@ def _sandbox_row(host, manifest=None) -> dict:
             "status": "not_started", "cards": None, "decided": None, "n_images": None, "last": None,
             "open_url": sandbox_url(host, manifest), "go_url": f"/reviews/go/{SANDBOX_ID}", "mode": "editor",
             "needs_you": False, "can_assign": False, "blind": False, "via": None, "facets": {}, "tree": False,
-            "closed": False, "images_reviewed": None, "by_sample": []}
+            "closed": False, "images_reviewed": None, "by_sample": [],
+            "marked_done": False}
 
 
 def list_reviews(cfg, user, can_see, *, show_all=False, access_mode=False, host=None, with_facets=True) -> list:
