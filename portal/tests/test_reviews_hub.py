@@ -238,6 +238,25 @@ class Hub(unittest.TestCase):
         _, _, only = self.get("/reviews/?show=all&kind=label_review", "admin")
         self.assertNotIn(f"/reviews/go/{PC}", self.main(only).split("All reviews", 1)[1])
 
+    def test_admin_opens_on_all_and_rows_show_ids(self):
+        """#99b: an admin's hub opens on All (show=mine narrows it); #99a: each non-blind row shows its id.
+        Controls: a basic person never gets Mine | All, and ?show=mine can't widen or change their list."""
+        _, _, adm = self.get("/reviews/", "admin")
+        self.assertIn(f"/reviews/go/{PC}", adm)                            # someone else's package, by default
+        self.assertRegex(adm, r'href="/reviews/\?[^"]*show=mine">Mine</a>')
+        self.assertRegex(adm, r'<a href="/reviews/\?status=open" aria-current="page">All</a>')
+        _, _, mine = self.get("/reviews/?show=mine", "admin")
+        self.assertNotIn(f"/reviews/go/{PC}", self.main(mine).split("All reviews", 1)[1])
+        self.assertRegex(mine, r'aria-current="page">Mine</a>')
+        _, _, old = self.get("/reviews/?show=all", "admin")                 # an old bookmark still means All
+        self.assertIn(f"/reviews/go/{PC}", old)
+        _, _, bas = self.get("/reviews/", "bas")
+        self.assertIn(f'<span class="cj-mut cj-rv-id">{PA_}', bas)
+        self.assertIn("images reviewed</span>", bas)                       # #99c: images marked Reviewed
+        self.assertIn('<details class="cj-rv-samp"><summary>By sample (3)</summary>', bas)   # #99c2 per sample
+        self.assertNotIn(PC, bas)
+        self.assertEqual(self.get("/reviews/?show=mine", "bas")[2].count("/reviews/go/"), bas.count("/reviews/go/"))
+
     def test_needs_more_link(self):
         rows = [{"id": f"pred_ps_20261112_{i:06x}", "kind": "prediction", "title": f"T{i}", "made_from": "", "owner": "bas",
                  "reviewers": [], "role": "yours", "status": "not_started", "cards": 3, "decided": 0, "n_images": 1,

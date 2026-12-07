@@ -253,6 +253,10 @@ class ListTests(World):
     def test_bar_shows_images(self):
         """#26: the progress shows images next to cards; one image is singular; no count -> cards only (control)."""
         r = dict(self.rows(user("bas"))[PRED_A], cards=5, decided=1, mode="cards")
+        self.assertEqual(r["images_reviewed"], 0)                       # #99c: a prediction row counts Reviewed images
+        self.assertIn("1 of 5 cards · 0 of 32 images reviewed<", REV._bar(dict(r, n_images=32)))
+        self.assertIn("1 of 5 cards · 7 of 32 images reviewed<", REV._bar(dict(r, n_images=32, images_reviewed=7)))
+        r["images_reviewed"] = None                                     # rows without the count: as before
         self.assertIn("1 of 5 cards · 32 images<", REV._bar(dict(r, n_images=32)))
         self.assertIn("1 of 5 cards · 1 image<", REV._bar(dict(r, n_images=1)))
         self.assertIn("1 of 5 cards<", REV._bar(dict(r, n_images=None)))                  # control

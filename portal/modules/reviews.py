@@ -88,6 +88,7 @@ esc = html.escape
 
 _cache: dict = {}
 _cards: dict = {}
+_splits: dict = {}          # package -> (data.js sig, {image file: sample label}), filled when card_progress parses
 _lock = threading.Lock()
 
 
@@ -113,17 +114,25 @@ def _is_checked(rec) -> bool:
 
 def edit_stats(pkg: Path) -> tuple:
     """(images checked, newest edit mtime or None), cached by the edits folder's mtime."""
-    ed = pkg / "edits"
+    n, newest, _ = _edit_scan(pkg)
+    return n, newest
+
+
+def _edit_scan(pkg: Path) -> tuple:
+    """(images checked, newest edit mtime or None, frozenset of image files marked Reviewed), cached by the edits
+    folder's mtime. "Reviewed" is the tool's own flag (edit.reviewed), the same count as the Jobs board and
+    `cryoev review progress` (titles.package_progress), so the hub's "images reviewed" agrees with them (#99c)."""
+    ed = Path(pkg) / "edits"
     try:
         sig = ed.stat().st_mtime_ns
     except OSError:
-        return 0, None
+        return 0, None, frozenset()
     key = str(pkg)
     with _lock:
         hit = _cache.get(key)
         if hit and hit[0] == sig:
-            return hit[1], hit[2]
-    n, newest = 0, None
+            return hit[1], hit[2], hit[3]
+    n, newest, rev = 0, None, set()
     try:
         for f in ed.glob("*.json"):
             try:
@@ -131,13 +140,18 @@ def edit_stats(pkg: Path) -> tuple:
             except OSError:
                 continue
             newest = t if newest is None or t > newest else newest
-            if _is_checked(_read_json(f)):
+            rec = _read_json(f)
+            if _is_checked(rec):
                 n += 1
+            edit = rec.get("edit") if isinstance(rec, dict) else None
+            if isinstance(edit, dict) and edit.get("reviewed"):
+                rev.add(rec.get("file") if isinstance(rec.get("file"), str) else f.stem)
     except OSError:
         pass
+    rev = frozenset(rev)
     with _lock:
-        _cache[key] = (sig, n, newest)
-    return n, newest
+        _cache[key] = (sig, n, newest, rev)
+    return n, newest, rev
 
 
 def _num(v) -> bool:
@@ -363,6 +377,11 @@ def card_progress(pkg: Path) -> tuple:
             cards = package_cards(data) if isinstance(data, dict) and isinstance(data.get("images"), list) else None
         except (OSError, ValueError, IndexError):
             cards = None
+        if cards is not None:                           # the same parse gives each image's sample (#99c)
+            with _lock:
+                _splits[key] = (dsig, {im["file"]: im.get("split") if isinstance(im.get("split"), str) else ""
+                                       for im in data["images"]
+                                       if isinstance(im, dict) and isinstance(im.get("file"), str)})
         if cards is None:
             return None, None
     total = sum(len(v) for v in cards.values())
@@ -373,6 +392,30 @@ def card_progress(pkg: Path) -> tuple:
     with _lock:
         _cards[key] = (dsig, esig, cards, done, total)
     return done, total
+
+
+def image_progress(pkg: Path) -> dict | None:
+    """{'images': n, 'reviewed': n marked Reviewed, 'by_sample': [(sample, reviewed, images), ...]} for a prediction or
+    label-set package (#99c, feedback #33), from card_progress's data.js parse (call that first) and _edit_scan. None
+    when the image list is not known (no data.js parse yet, or an unreadable one)."""
+    pkg = Path(pkg)
+    try:
+        st = (pkg / "data.js").stat()
+    except OSError:
+        return None
+    with _lock:
+        hit = _splits.get(str(pkg))
+    if not hit or hit[0] != (st.st_mtime_ns, st.st_size):
+        return None
+    split_of = hit[1]
+    rev = _edit_scan(pkg)[2]
+    tot: dict = {}
+    for file, sample in split_of.items():
+        t = tot.setdefault(sample, [0, 0])
+        t[1] += 1
+        t[0] += 1 if file in rev else 0
+    by_sample = [(k, v[0], v[1]) for k, v in sorted(tot.items(), key=lambda kv: (kv[0] == "", kv[0].lower()))]
+    return {"images": len(split_of), "reviewed": sum(1 for f in split_of if f in rev), "by_sample": by_sample}
 
 
 def may_open(user: dict, meta: dict, can_see) -> bool:
@@ -703,6 +746,12 @@ STYLE = """<style>
 .cj-rv-c2{flex:1 1 110px;display:flex;flex-direction:column;gap:3px;font-size:.88rem;min-width:0;overflow-wrap:anywhere}
 .cj-rv-c3{flex:1.2 1 140px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:.88rem;min-width:0}
 .cj-rv-c4{flex:1.2 1 130px}
+.cj-rv-id{font-family:var(--cj-mono);font-size:.74rem;user-select:all}
+.cj-rv-id span{user-select:text}
+.cj-rv-samp{font-size:.8rem;margin-top:4px}
+.cj-rv-samp summary{cursor:pointer;color:var(--acc)}
+.cj-rv-samp ul{list-style:none;margin:4px 0 0;padding:0;display:flex;flex-direction:column;gap:2px}
+.cj-rv-samp li{display:flex;justify-content:space-between;gap:8px;overflow-wrap:anywhere}
 .cj-rv-c5{flex:.8 1 90px;font-size:.85rem;color:var(--mut)}
 .cj-rv-c6{flex:.8 1 90px}
 .cj-rv-c7{flex:0 0 auto;margin-left:auto}
@@ -787,16 +836,35 @@ def images_text(r) -> str:
     return f" · {n} image{'' if n == 1 else 's'}"
 
 
+def reviewed_text(r) -> str:
+    """" · 12 of 40 images reviewed" (#99c: images marked Reviewed, as on the Jobs board), else images_text."""
+    rv, n = r.get("images_reviewed"), r.get("n_images")
+    if isinstance(rv, int) and isinstance(n, int) and not isinstance(rv, bool) and n > 0:
+        return f" · {rv} of {n} image{'' if n == 1 else 's'} reviewed"
+    return images_text(r)
+
+
+def by_sample_html(r) -> str:
+    """Per-sample images reviewed (#99c, feedback #33) in a closed <details>; only with 2 or more samples."""
+    rows = r.get("by_sample") or []
+    if len(rows) < 2:
+        return ""
+    lis = "".join(f'<li><span>{esc(s or "no sample")}</span><span class="cj-rv-prog">{a} of {b}</span></li>'
+                  for s, a, b in rows)
+    return (f'<details class="cj-rv-samp"><summary>By sample ({len(rows)})</summary>'
+            f'<ul>{lis}</ul></details>')
+
+
 def _bar(r) -> str:
     if r.get("cards") is None:
-        imgs = images_text(r)
+        imgs = reviewed_text(r)
         return f'<span class="cj-rv-prog">{imgs[3:] if imgs else "—"}</span>'
     d, t = r.get("decided") or 0, r["cards"]
     pct = 0 if not t else max(1.5 if d else 0, round(1000 * d / t) / 10)
     return (f'<span class="cj-rv-bar-wrap"><span class="cj-rv-bar" role="progressbar" aria-valuemin="0" '
             f'aria-valuemax="{t}" aria-valuenow="{d}" aria-label="{"items done by every reviewer" if r.get("kind") == "objects" else "cards decided"}">'
             f'<span style="width:{pct}%"></span></span><span class="cj-rv-prog">{d} of {cards_text(t, r.get("kind"))}'
-            f'{images_text(r)}</span></span>')
+            f'{reviewed_text(r)}</span></span>')
 
 
 def _chip(kind) -> str:
@@ -867,11 +935,16 @@ def _row_html(r) -> str:
             assign += f' <a href="{PREFIX}/{esc(r["id"])}/close">Close set</a>'
     last = "—" if blind or kind == "sandbox" else _when(r["last"], built=r["status"] == "not_started")
     label = "Open /review/" if r["open_url"] == "/review/" else ("Open ↗" if kind == "sandbox" else "Open")
+    samples = [x for x in (r.get("facets") or {}).get("samples") or [] if isinstance(x, str)]
+    smp = (f' · <span title="{esc("; ".join(samples))}">{len(samples)} sample{"" if len(samples) == 1 else "s"}</span>'
+           if samples and not blind else "")
+    ident = ("" if blind or kind == "sandbox" else       # #99a: the id, small and selectable, as on the Data lists
+             f'<span class="cj-mut cj-rv-id">{esc(r["id"])}{smp}</span>')
     return (f'<div class="cj-rv-row"><div class="cj-rv-c1"><div class="cj-rv-line">{_chip(kind)}'
-            f'<b>{esc(r["title"])}</b>{tags}</div><span class="cj-mut">{esc(r["made_from"])}</span></div>'
+            f'<b>{esc(r["title"])}</b>{tags}</div><span class="cj-mut">{esc(r["made_from"])}</span>{ident}</div>'
             f'<div class="cj-rv-c2"><span>{esc(owner)}</span>{via}</div>'
             f'<div class="cj-rv-c3"><span>{esc(revs)}</span>{assign}</div>'
-            f'<div class="cj-rv-c4">{_bar(r) if kind != "sandbox" else ""}</div>'
+            f'<div class="cj-rv-c4">{_bar(r) if kind != "sandbox" else ""}{"" if blind else by_sample_html(r)}</div>'
             f'<div class="cj-rv-c5">{esc(last)}</div><div class="cj-rv-c6">{_status_pill(r)}</div>'
             f'<div class="cj-rv-c7"><a class="cj-rv-btn2" href="{esc(_open_href(r))}">{esc(label)}</a></div></div>')
 
@@ -899,7 +972,9 @@ def render_hub(rows, *, user, params, flash_html="") -> str:
     from portal import review_index as RI
     me = user.get("id")
     is_admin = user.get("role") == "admin"
-    show = "all" if is_admin and params.get("show") == "all" else ""
+    # #99b: an admin's hub opens on All (show=mine for their own); old show=all links still mean All
+    mine_only = is_admin and params.get("show") == "mine"
+    show = "mine" if mine_only else ""
     kind = params.get("kind") if params.get("kind") in RI.KINDS else ""
     more = params.get("more") == "1"
     q = listing.parse_query(params, default_status="open")
@@ -942,10 +1017,10 @@ def render_hub(rows, *, user, params, flash_html="") -> str:
                     f'{esc(label)} <span class="cj-rv-n">{counts[k]}</span></a>')
     bar = f'<nav class="cj-rv-tabs" aria-label="Kind">{"".join(tabs)}</nav>'
     if is_admin:
-        mine_cur, all_cur = ("", ' aria-current="page"') if show else (' aria-current="page"', "")
+        mine_cur, all_cur = (' aria-current="page"', "") if mine_only else ("", ' aria-current="page"')
         bar += ('<div class="cj-rv-line"><span class="cj-mut">admin</span><nav class="cj-rv-scope" aria-label="Whose reviews">'
-                f'<a href="{esc(_link(base_q, (("kind", kind),)))}"{mine_cur}>Mine</a>'
-                f'<a href="{esc(_link(base_q, (("show", "all"), ("kind", kind))))}"{all_cur}>All</a></nav></div>')
+                f'<a href="{esc(_link(base_q, (("show", "mine"), ("kind", kind))))}"{mine_cur}>Mine</a>'
+                f'<a href="{esc(_link(base_q, (("kind", kind),)))}"{all_cur}>All</a></nav></div>')
     out.append(f'<div class="cj-rv-bar2">{bar}</div>')
 
     people = sorted({p for r in rows if not r["blind"] for p in ([r["owner"]] if r.get("owner") else []) + r["reviewers"]})
@@ -1088,7 +1163,7 @@ def routes(ctx) -> list:
     def index(request: Request):
         user = ctx.user(request)
         params = request.query_params
-        rows = rows_for(request, show_all=user.get("role") == "admin" and params.get("show") == "all")
+        rows = rows_for(request, show_all=user.get("role") == "admin" and params.get("show") != "mine")   # #99b
         text = AD.flash_take(AD.binding(request), params.get("f"))
         flash = f'<p class="cj-rv-note" role="status">{esc(text)}</p>' if text else ""
         return show(request, "Reviews", render_hub(rows, user=user, params=params, flash_html=flash))
