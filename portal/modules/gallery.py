@@ -1,6 +1,7 @@
 """
 Gallery module (BUILD_CONTRACTS.md section 13; round 7 Phase 1): browse the montages and tiles of a raw conversion,
 mark tiles keep / maybe / reject (with reasons, stars, a note), read a report of the run, download it.
+"Select tiles" (feedback #38, 12-04): tap tiles / drag over a montage / Select all, then mark them all at once (gallery.js).
 
     PREFIX = "/gallery"    ROLES = admin + advanced (as Predict's raw conversion: predict.RAW_ROLES)
 
@@ -834,7 +835,7 @@ def montage_html(c: Conv, m: dict, state) -> str:
         out.append(f' <a class="cj-gallery-full" data-item data-kind="m" data-cid="{c.cid}" data-k="{esc(m["name"])}" '
                    f'href="{base}/m/{u(m["name"])}"{nm}{" data-sb" if m["sb"] else ""}'
                    f'{flag_attrs(state.get(m["name"]))} title="Montage {esc(m["name"])}">Full size</a>')
-    out.append("</h4>")
+    out.append(' <button type="button" class="cj-gallery-btn cj-gallery-selall" data-select-all hidden>Select all</button></h4>')
     boxes = {b["k"]: b for b in m["boxes"]}
     if m["file"] and m["w"] and m["h"]:
         out.append(f'<div class="cj-gallery-stage" style="aspect-ratio:{m["w"]:.0f}/{m["h"]:.0f}">'
@@ -919,7 +920,9 @@ def page_gallery(convs, states, who, cids_q: str, compare: bool, analyse_key=Non
            f'<label>Sample <select data-filter="sample">{options(samples, "All")}</select></label>'
            f'<label>Grid <select data-filter="grid">{options(grids, "All")}</select></label>'
            f'<label>Reason <select data-filter="tag">{options(TAGS, "All")}</select></label>'
-           '<button type="button" class="cj-gallery-btn" data-filter-reset hidden>Clear filters</button></div>'
+           '<button type="button" class="cj-gallery-btn" data-filter-reset hidden>Clear filters</button>'
+           '<button type="button" class="cj-gallery-btn" data-select-mode aria-pressed="false" title="Mark several tiles at once: '
+           'tap them, or drag over a montage, then Reject / Maybe / Keep">Select tiles</button></div>'
            f'<p class="cj-gallery-sum" id="cj-gallery-sum" aria-live="polite">{counts_line(tot)}</p></div>')
     body = "".join(conv_gallery_html(c, states[c.cid], len(convs) > 1) for c in convs)
     cls = "cj-gallery-cols" if len(convs) > 1 else ""
