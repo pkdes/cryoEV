@@ -246,6 +246,13 @@ def render_form(purpose, tok, sets, models, lv, b, cov, roster, me, busy) -> str
     if purpose == "audit":
         grid.append('<div class="cj-rs-field"><span>Decoys</span><span class="cj-rs-fixed">10% of cards</span></div>')
     revs = ""
+    if purpose == "revise":                             # #99e: pick reviewers now (optional); they get it in
+        boxes = "".join(f'<label><input type="checkbox" name="reviewer" value="{esc(p)}"> {esc(p)}</label>'
+                        for p in roster)                # "Needs your review" once it is built
+        revs = (f'<fieldset class="cj-rs-field" style="border:0;margin:0;padding:0"><legend>Reviewers '
+                f'<span class="cj-mut">optional</span></legend><div class="cj-rs-revs">'
+                f'{boxes or "No one is on the roster."}</div><span class="cj-mut">They see it under Needs your '
+                f'review once it is built. You can add or remove reviewers later with Assign.</span></fieldset>')
     if purpose == "audit":
         boxes = "".join(f'<label><input type="checkbox" name="reviewer" value="{esc(p)}"> {esc(p)}</label>'
                         for p in roster if p != me)
@@ -255,8 +262,8 @@ def render_form(purpose, tok, sets, models, lv, b, cov, roster, me, busy) -> str
                 f'<b style="color:var(--warn)">required</b></legend><div class="cj-rs-revs">{boxes or "No one else is on the roster."}'
                 f'</div><span class="cj-mut">You own this audit, so you can\'t review it. Who decided what, and the '
                 f'decoy counts, stay hidden until it ends.</span></fieldset>')
-    note = ("No decoys. Reviewers are added afterwards. When done, Apply makes a new label set that supersedes this "
-            "one." if purpose == "revise" else "")
+    note = ("No decoys. When done, Apply makes a new label set that supersedes this one." if purpose == "revise"
+            else "")
     dis = " disabled" if busy or not cov.get("ok") else ""
     why = "" if not dis else (' <span class="cj-mut">' + ("Another review is being built." if busy else
                                                          "The label set's images aren't ready (see above).")
