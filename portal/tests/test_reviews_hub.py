@@ -486,6 +486,19 @@ class MarkDone(unittest.TestCase):
         self.assertEqual((ln["status"], ln["note"]), ("in_review", "reopened"))
         self.assertFalse(REV.marked_done(ln))
 
+    def test_the_next_read_sees_the_new_status(self):
+        # preview 12-07: the hub read the registry from its 10 s cache, so the row stayed "In progress" with a
+        # Mark done button right after Mark done; a second click then said "already done"
+        from portal.modules.data import records as DREC
+        who = sorted(__import__("registry.store", fromlist=["roster"]).roster())[0]
+        before, _ = DREC.read_registry(self.reg)
+        self.assertEqual(before["review_package"][self.pid]["status"], "in_review")      # control: cached now
+        self.assertEqual(REV.mark_done(self.reg, self.pid, who), "written")
+        after, _ = DREC.read_registry(self.reg)
+        self.assertEqual(after["review_package"][self.pid]["status"], "reviewed")
+        self.assertEqual(REV.mark_done(self.reg, self.pid, who, reopen=True), "written")
+        self.assertEqual(DREC.read_registry(self.reg)[0]["review_package"][self.pid]["status"], "in_review")
+
     def test_refusals(self):
         self.assertEqual(REV.mark_done(None, self.pid, "pujan"), "no registry")
         self.assertEqual(REV.mark_done(self.reg, "pred_ps_20990101_none00", "pujan"), "not in the registry")

@@ -701,6 +701,8 @@ def mark_done(reg, pkg_id: str, who: str, reopen: bool = False) -> str:
             return "already done"
         store.set_status(pkg_id, "in_review" if reopen else "reviewed", who, root=Path(reg), via=None,
                          note=REOPEN_NOTE if reopen else DONE_NOTE)
+        from portal.modules.data import records as DREC
+        DREC.forget_registry(reg)                       # the redirected hub shows the new status, not a 10 s old one
         return "written"
     except Exception as e:                              # noqa: BLE001
         return f"not written ({type(e).__name__})"
