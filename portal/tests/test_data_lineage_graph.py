@@ -98,6 +98,22 @@ def reach(n, pairs, start):
     return seen
 
 
+def reach_up(triples, start, stop_roles):
+    """Ancestors of start over (a, b, role) read b -> a; a parent reached over a stop role is kept but not climbed
+    from (TODO #127); the same parent reached over another edge is climbed."""
+    up = {}
+    for a, b, role in triples:
+        up.setdefault(b, []).append((a, role in stop_roles))
+    keep, climbed, todo = {start}, {start}, [start]
+    for i in todo:
+        for j, stop in up.get(i, []):
+            keep.add(j)
+            if not stop and j not in climbed:
+                climbed.add(j)
+                todo.append(j)
+    return keep
+
+
 class Function(TG.Roots, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -135,10 +151,10 @@ class Function(TG.Roots, unittest.TestCase):
                     g = self.item(v, key)
                     self.assertEqual(g["nodes"][g["focus"]]["title"], full["nodes"][f]["title"])
                     down = reach(len(keys), pairs, f)
-                    up = reach(len(keys), [(b, a) for a, b in pairs], f)
+                    up = reach_up(list(full["edges"]) + [(a, b, "part") for a, b in parts], f, D.ITEM_STOP_ROLES)
                     want = sorted(down | up)
                     got = [keys.index(key_of(n)) for n in g["nodes"]]
-                    self.assertEqual(got, want)                         # exactly ancestors + descendants + focus
+                    self.assertEqual(got, want)    # exactly ancestors (not past a model's predictions edge) + descendants
                     new = {old: k for k, old in enumerate(got)}
                     self.assertEqual(g["edges"], [[new[a], new[b], r] for a, b, r in full["edges"]
                                                   if a in new and b in new])
@@ -149,6 +165,20 @@ class Function(TG.Roots, unittest.TestCase):
                         self.assertEqual(n["part"], new.get(o["part"], -1))
                     self.assertEqual(g["scope"], "item")
                     self.assertFalse(g["more"])
+
+    def test_stop_rule_is_per_edge(self):
+        """A parent reached over a "predictions" edge is kept but not climbed; reached over another edge it is."""
+        def node(t):
+            return {"title": t, "kind": "x", "col": 0, "hist": 0, "part": -1, "sub": "", "status": None, "url": None,
+                    "maker": "x"}
+        names = ["F", "M", "MP", "X", "Y", "XP"]
+        g = {"schema": 1, "cols": [], "focus": 0, "error": None, "nodes": [node(t) for t in names],
+             "edges": [[1, 0, "predictions"], [2, 1, "train_data"],          # M made F: M kept, MP not
+                       [3, 0, "predictions"], [3, 4, "source"], [4, 0, "source"], [5, 3, "source"]]}
+        t = {n["title"] for n in D.item_graph(g)["nodes"]}
+        self.assertEqual(t, {"F", "M", "X", "Y", "XP"})                  # X also reached via Y, so XP is in
+        g["edges"] = [e for e in g["edges"] if e[:2] != [4, 0]]
+        self.assertEqual({n["title"] for n in D.item_graph(g)["nodes"]}, {"F", "M", "X"})
 
     def test_mid_chain_dataset(self):
         g = self.item(TG.ADMIN, "dataset|" + DS_MID)

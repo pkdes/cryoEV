@@ -233,6 +233,24 @@ class HistogramPage(P2):
         folded = counts[:xmax // 10] + [sum(counts[xmax // 10:])]
         self.assertEqual(len(re.findall(r'<rect class="cj-results-bar"', fig)), sum(1 for c in folded if c))
 
+    def test_count_label_on_each_nonempty_bar(self):
+        """Feedback #37: each bar with EVs carries its count as text (shown on hover or tap); empty bins get none."""
+        h = {"bin_nm": 10, "max_nm": 60, "counts": [0, 4, 12, 0, 1, 0]}
+        out = R.hist_chart(0, "S", {"diam_hist": h})
+        self.assertEqual(re.findall(r'<text class="cj-results-cnt"[^>]*>(\d+)</text>', out), ["4", "12", "1"])
+        for m in re.finditer(r'<g class="cj-results-binx">(.*?)</g>', out):
+            self.assertEqual("cj-results-cnt" in m.group(1), "cj-results-bar" in m.group(1))
+        self.assertIn("Hover or tap a bar for its count.", out)
+        self.assertIn('role="img"', out)
+        self.assertNotIn("tabindex", out)
+        self.assertNotIn("<script", out)
+
+    def test_tap_script_and_css_ship(self):
+        self.assertIn("cj-results-binx", R.JS)
+        self.assertIn("classList.toggle('cj-on')", R.JS)
+        css = (Path(R.__file__).resolve().parents[1] / "templates" / "results.html").read_text(encoding="utf-8")
+        self.assertIn(".cj-results-binx:hover .cj-results-cnt,.cj-results-binx.cj-on .cj-results-cnt{opacity:1}", css)
+
     def test_no_histogram_for_a_sample_without_evs(self):
         page = self.page(NOEV, "owner")
         self.assertNotIn("cj-results-fig cj-results-histfig", page)

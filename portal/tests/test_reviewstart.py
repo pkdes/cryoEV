@@ -267,6 +267,22 @@ class Builds(Base):
         self.assertEqual(raw["detail"], "Images found 3 of 3 (1 through the registry's duplicate_of link) · "
                                         "sizes match")
 
+    def test_revise_with_reviewers_lands_in_their_queue(self):
+        """#99e: reviewers picked on the Revise form are written into the package (so it is in their Needs your
+        review); the form offers every roster person, the owner too (a revise is not blind)."""
+        name, rc, st = self.build("revise", reviewers=["alyssia"])
+        self.assertEqual((rc, st["phase"]), (0, "done"), st)
+        meta = json.loads((self.w["review"] / name / "review_package.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["reviewers"], ["alyssia"])
+        line = store.current("review_package", self.w["registry"])[name]
+        self.assertNotIn("reviewers", line)                                # the registry line still never lists them
+        from portal.modules import reviewstart as RS
+        html = RS.render_form("revise", "tok", [], [], F.LV, None, {"ok": True}, ["alyssia", T.USER], T.USER, False)
+        for p in ("alyssia", T.USER):
+            self.assertIn(f'name="reviewer" value="{p}"', html)
+        self.assertIn("optional", html)
+        self.assertNotIn("Reviewers are added afterwards", html)
+
     def test_audit_end_to_end_nothing_blind_outside_work(self):
         name, rc, st = self.build("audit", reviewers=["alyssia"])
         self.assertEqual((rc, st["phase"]), (0, "done"), st)

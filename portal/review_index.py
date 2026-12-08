@@ -28,6 +28,9 @@ and B1's hub call it):
           blind       bool (audits)
           via         owner_via or None (None on audits)
           facets      portal.listing.facets(...) for prediction rows, else {} (B2's helper)
+          images_reviewed  images marked Reviewed (prediction / label-set rows; #99c), else None
+          by_sample   [[sample, reviewed, images], ...] for those rows, else []
+          marked_done bool: the registry's explicit "reviewed" came from Mark done (#99d), so Reopen applies
           tree        (round 15) bool: a whole-tree object set (data.js mode "tree", or review_package.json mode)
           closed      (round 15) bool: an object set that is closed (review_package.json closed: true, or an
                       explicit registry status past review: reviews.object_set_closed); its status is "finished"
@@ -71,7 +74,8 @@ SANDBOX_ID = "sandbox"
 REGISTRY_STATUS = {"built": "not_started", "in_review": "in_progress", "reviewed": "finished", "applied": "applied",
                    "superseded": "finished", "abandoned": "finished"}
 FIELDS = ("id", "kind", "title", "made_from", "owner", "reviewers", "role", "status", "cards", "decided", "n_images",
-          "last", "open_url", "go_url", "mode", "needs_you", "can_assign", "blind", "via", "facets", "tree", "closed")
+          "last", "open_url", "go_url", "mode", "needs_you", "can_assign", "blind", "via", "facets", "tree", "closed",
+          "images_reviewed", "by_sample", "marked_done")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 OBJECTS_PREFIX = "pred_obj_"   # contract C4: an object set's folder (served like any pred_ package)
 
@@ -218,7 +222,9 @@ def objects_made_from(meta) -> str:
     return " · ".join(x for x in ("Object set", schema_of(meta), items) if x)
 
 
-def _status(pkg_id, records, applied, decided, cards, last_edit, closed=False) -> str:
+def _status(pkg_id, records, applied, decided, cards, last_edit, closed=False, images_done=False) -> str:
+    """images_done: every image has been marked reviewed. A package with no Quick check cards (no flagged objects)
+    is finished only then, never by '0 of 0 cards' (feedback #39: pred_ps_20261130_e7711b was hidden as finished)."""
     reg = (records.get("review_package") or {}).get(pkg_id)
     if isinstance(reg, dict) and _str(reg.get("status_by")) and reg.get("status") in REGISTRY_STATUS:
         return REGISTRY_STATUS[reg["status"]]
@@ -226,7 +232,7 @@ def _status(pkg_id, records, applied, decided, cards, last_edit, closed=False) -
         return "finished"
     if pkg_id in applied:
         return "applied"
-    if cards is not None and decided is not None and decided >= cards:
+    if cards is not None and decided is not None and decided >= cards and (cards > 0 or images_done):
         return "finished"
     if last_edit is not None or (decided or 0) > 0:
         return "in_progress"
@@ -271,11 +277,13 @@ def _row(d: Path, meta: dict, *, user, records, applied, proot, core: bool, hidd
     role = "yours" if owner and owner == me else "reviewer" if me and me in revs else ""
     decided, cards = REV.card_progress(d)
     _, last_edit = REV.edit_stats(d)
+    prog = REV.image_progress(d) if kind in ("prediction", "label_review") else None      # #99c
     reg = (records.get("review_package") or {}).get(pid)
     built = _epoch(meta.get("built")) or (_epoch(reg.get("built")) if isinstance(reg, dict) else None)
     closed = kind == "objects" and REV.object_set_closed(meta, reg if isinstance(reg, dict) else None)
     tree = kind == "objects" and (meta.get("mode") == "tree" or REV.object_mode(d) == "tree")
-    status = _status(pid, records, applied, decided, cards, last_edit, closed)
+    images_done = bool(prog) and bool(prog.get("images")) and (prog.get("reviewed") or 0) >= prog["images"]
+    status = _status(pid, records, applied, decided, cards, last_edit, closed, images_done)
     ps_dir = Path(proot) / pid[len("pred_"):] if kind == "prediction" and proot else None
     req = _read_json(ps_dir / "request.json") if ps_dir is not None else None
     req = req if isinstance(req, dict) else None
@@ -283,6 +291,8 @@ def _row(d: Path, meta: dict, *, user, records, applied, proot, core: bool, hidd
     open_url = "/review/" if core else f"/review/{pid}/"
     via = _str(meta.get("owner_via")) or _str((req or {}).get("owner_via"))
     n = meta.get("n_images")
+    if prog is not None and not (isinstance(n, int) and not isinstance(n, bool)):
+        n = prog["images"]
     return {
         "id": pid, "kind": kind,
         "title": _blind_title(built) if blind and not is_admin else _title(pid, meta, kind, records, req),
@@ -294,6 +304,9 @@ def _row(d: Path, meta: dict, *, user, records, applied, proot, core: bool, hidd
         "needs_you": bool(role) and status in ("not_started", "in_progress") and not (blind and role == "yours"),
         "can_assign": not core and (is_admin or (bool(owner) and owner == me)),
         "blind": blind, "via": None if blind else via, "facets": facets, "tree": bool(tree), "closed": bool(closed),
+        "images_reviewed": prog["reviewed"] if prog else None,
+        "by_sample": [list(x) for x in prog["by_sample"]] if prog else [],
+        "marked_done": REV.marked_done(reg),
     }
 
 
@@ -321,7 +334,8 @@ def _sandbox_row(host, manifest=None) -> dict:
             "status": "not_started", "cards": None, "decided": None, "n_images": None, "last": None,
             "open_url": sandbox_url(host, manifest), "go_url": f"/reviews/go/{SANDBOX_ID}", "mode": "editor",
             "needs_you": False, "can_assign": False, "blind": False, "via": None, "facets": {}, "tree": False,
-            "closed": False}
+            "closed": False, "images_reviewed": None, "by_sample": [],
+            "marked_done": False}
 
 
 def list_reviews(cfg, user, can_see, *, show_all=False, access_mode=False, host=None, with_facets=True) -> list:

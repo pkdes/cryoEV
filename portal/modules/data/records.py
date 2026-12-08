@@ -232,6 +232,13 @@ def read_registry(root, now=None) -> tuple:
     return records, error
 
 
+def forget_registry(root) -> None:
+    """Drop the cached read of this registry root, after a portal write (Mark done / Reopen) to it."""
+    if root is not None:
+        with _lock:
+            _registry_cache.pop(str(root), None)
+
+
 # ---------------------------------------------------------------- where the data folders are, and path checks
 def configured_root(which: str):
     """The CryoAI-laptop ("laptop") or Cryo-image-processing ("processing") folder, or None."""

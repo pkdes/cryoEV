@@ -7,6 +7,17 @@ How to add an entry: put it at the top as `## YYYY-MM-DD HH:MM · Short title`, 
 **Components:** line (portal / review page / registry / CLI). When the review page changes, also bump `PAGE_VERSION`
 near the top of annotation/review_tool/index.html.
 
+## 2026-12-07 16:00 · Reviews hub: progress per image and sample, Mark done; clearer lineage graph
+
+- **Reviews hub:** each row shows the review's id (select it to copy) and its number of samples. Progress now says **"12 of 40 images reviewed"** (images marked Reviewed, the same count as the Jobs board), and **By sample** opens the same count for each sample.
+- **Mark done:** the owner of a prediction or label-set review (or an admin) can finish it without deciding every image. It moves to Finished for everyone and leaves "Needs your review". **Reopen** undoes it. Object sets still use Close set.
+- **Admins** now land on **All** reviews; **Mine** shows only your own.
+- A review with nothing flagged for Quick check (for example 20261125 plasma UC vs SEC) no longer shows as Finished and hidden; it stays open until its images are reviewed.
+- **Revise a label set:** you can pick reviewers on the form; they see it under "Needs your review" once it is built.
+- **Lineage graph** of a prediction set or package: shows the imaging session and the conversion it ran on, and the model that made it, but no longer the model's whole training history.
+- **Results histograms:** hover or tap a bar to see its count. **All reports** (feedback list) uses the full window width.
+- **Components:** portal (reviews, results, data lineage, feedback)
+
 ## 2026-12-04 17:30 · Gallery: mark many tiles at once
 
 - **Select tiles** (gallery filter bar): tap tiles or montage regions to pick them, **drag over a montage** to pick every region the rectangle touches, or use **Select all** on a montage. Then **Reject**, **Maybe**, **Keep** or **Clear mark** marks them all in one go.

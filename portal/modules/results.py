@@ -513,7 +513,8 @@ def shared_xmax(samples: dict):
 
 def hist_chart(idx: int, label: str, s: dict, xmax=None) -> str:
     """Server-drawn histogram of one sample's EV diameters (results.json diam_hist). One hue, bars separated by a
-    2 px card-coloured stroke, recessive grid, a hover title per bin, no script. x in %, y in px, like diam_chart.
+    2 px card-coloured stroke, recessive grid, a hover title per bin, and the bin's count drawn above its bar, shown on
+    hover or after a tap (results.js toggles cj-on; feedback #37). x in %, y in px, like diam_chart.
     xmax (nm; the page's shared axis end): bins from there up are folded into one '>= xmax' bar; the table still
     lists the original bins."""
     h = s["diam_hist"]
@@ -560,8 +561,10 @@ def hist_chart(idx: int, label: str, s: dict, xmax=None) -> str:
         tip = f"{bin_label(h2, k)}: {plural(c, 'EV')}"
         bar = (f'<rect class="cj-results-bar" x="{x0:.3f}%" y="{y(c):.1f}" width="{bw:.3f}%" '
                f'height="{top + ph - y(c):.1f}"/>') if c else ""
+        cnt = (f'<text class="cj-results-cnt" x="{x0 + bw / 2:.3f}%" y="{max(y(c) - 4, 11):.1f}" '
+               f'text-anchor="middle">{c}</text>') if c else ""
         parts.append(f'<g class="cj-results-binx"><title>{esc(tip)}</title>'
-                     f'<rect class="cj-results-hit" x="{x0:.3f}%" y="{top}" width="{bw:.3f}%" height="{ph}"/>{bar}</g>')
+                     f'<rect class="cj-results-hit" x="{x0:.3f}%" y="{top}" width="{bw:.3f}%" height="{ph}"/>{bar}{cnt}</g>')
     parts.append("</svg>")
     rows = "".join(f'<tr><td class="cj-results-l">{esc(bin_label(h, k))}</td><td>{c}</td></tr>'
                    for k, c in enumerate(full) if c)
@@ -571,7 +574,7 @@ def hist_chart(idx: int, label: str, s: dict, xmax=None) -> str:
              f'<p class="cj-mut cj-results-note">{esc("Only bins with EVs are listed. A bin includes its lower edge and excludes its upper (10 ≤ d < 20 nm).")}</p></details>')
     return (f'<figure class="cj-card cj-results-fig cj-results-histfig" data-sample="{esc(str(label))}">'
             f'<figcaption>{esc(short(label))}: {esc(plural(sum(counts), "EV"))} by diameter'
-            f'<span class="cj-mut">{esc("Each bar is " + fnum(step, 0) + " nm wide. Hover a bar for its count.")}</span>'
+            f'<span class="cj-mut">{esc("Each bar is " + fnum(step, 0) + " nm wide. Hover or tap a bar for its count.")}</span>'
             f'</figcaption>{"".join(parts)}{table}</figure>')
 
 
@@ -1840,9 +1843,18 @@ def downloads_zips(ps_id: str, has_pkg: bool, outlines: bool = True) -> str:
 
 # ---------------------------------------------------------------- the page's script (served as /results/results.js)
 JS = r"""// Results page (portal/modules/results.py): while a computation runs, GET api/status (same origin) every few
-// seconds and reload the page when it is done. The button form is disabled after one press. No HTML built here.
+// seconds and reload the page when it is done. The button form is disabled after one press. A tap on a histogram
+// bin shows its count (class cj-on; hover shows it with CSS alone; feedback #37). No HTML built here.
 (function () {
   'use strict';
+  document.addEventListener('click', function (e) {
+    var g = e.target && e.target.closest ? e.target.closest('.cj-results-binx') : null;
+    var svg = g ? g.closest('svg') : null;
+    Array.prototype.forEach.call(document.querySelectorAll('.cj-results-binx.cj-on'), function (o) {
+      if (o !== g) o.classList.remove('cj-on');
+    });
+    if (g && svg && g.querySelector('.cj-results-cnt')) g.classList.toggle('cj-on');
+  });
   if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
   Array.prototype.forEach.call(document.querySelectorAll('form.cj-results-form'), function (f) {
     f.addEventListener('submit', function () {

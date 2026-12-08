@@ -21,7 +21,8 @@ from portal.modules.data.details import detail, make_thumb, thumbnail_sources
 from portal.modules.data.lineage import lineage_tree
 from portal.modules.data import labelpages as LP
 from portal.modules.data.graphs import (
-    SCRIPT, graph_focus_key, history_registry, item_graph, lab_graph, source_focus, source_graph)
+    ANALYSIS_ENTITIES, SCRIPT, analysis_graph, graph_focus_key, history_registry, item_graph, lab_graph, source_focus,
+    source_graph)
 from portal.modules.data.render import (
     breadcrumb, page_body, render_detail, render_lab_graph, render_lineage, render_list, render_overview,
     render_search)
@@ -184,6 +185,8 @@ def routes(ctx) -> list:
         root = getattr(ctx.cfg, "registry", None)
         if request.query_params.get("scope") == "item" and source_focus(focus):
             return ctx.json(source_graph(records, viewer, root, focus))     # a session / grid
+        if request.query_params.get("scope") == "item" and focus and focus.split("|", 1)[0] in ANALYSIS_ENTITIES:
+            return ctx.json(analysis_graph(records, viewer, root, focus))   # a prediction set / package (#127)
         g = lab_graph(records, viewer, root, focus)
         return ctx.json(item_graph(g) if request.query_params.get("scope") == "item" else g)
 

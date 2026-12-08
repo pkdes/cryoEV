@@ -88,6 +88,10 @@
 .cj-results-hist{max-width:100%}
 .cj-results-bar{fill:var(--s1);stroke:var(--card);stroke-width:2}
 .cj-results-binx:hover .cj-results-bar{fill-opacity:.8}
+.cj-results-cnt{fill:var(--fg);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;opacity:0;
+  pointer-events:none;paint-order:stroke;stroke:var(--card);stroke-width:3px}
+.cj-results-binx:hover .cj-results-cnt,.cj-results-binx.cj-on .cj-results-cnt{opacity:1}
+.cj-results-binx.cj-on .cj-results-bar{fill-opacity:.8}
 .cj-results-histtab{margin-top:8px;border:0;padding:0}
 .cj-results-set-t{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;min-width:0}
 @media (max-width:480px){

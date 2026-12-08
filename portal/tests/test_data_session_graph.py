@@ -218,6 +218,32 @@ class Function(TG.Roots, unittest.TestCase):
     def graph(self, v, focus, reg=None):
         return D.source_graph(self.records(reg), v, reg or self.reg, focus)
 
+    # ------------------------------------------------------------ a prediction package's own Graph (TODO #127)
+    def test_package_graph_shows_its_source_not_the_models_chain(self):
+        """Feedback #32: a prediction package's Graph = conversion-run set <- conversion <- session, plus the model
+        that made it; never the model's training chain (DS, LV) or another analysis of the same model (Q, QPKG)."""
+        for name, v in (("admin", self.ADMIN), ("A", self.A)):
+            with self.subTest(viewer=name):
+                g = D.analysis_graph(self.records(), v, self.reg, "review_package|" + PKG2)
+                self.assertEqual(titles(g), {S, CID, P2, PKG2, MOD})
+                self.assertEqual(g["nodes"][g["focus"]]["title"], PKG2)
+                e = pairs_of(g)
+                for pair in ((S, CID), (CID, P2), (P2, PKG2), (MOD, PKG2)):
+                    self.assertIn(pair, e)
+                self.assertTrue(titles(g).isdisjoint({DS, LV, Q, QPKG, P, P3}))
+        # control: the plain item graph (no source step) has the model but no session or conversion
+        plain = D.item_graph(D.lab_graph(self.records(), self.A, self.reg, "review_package|" + PKG2))
+        self.assertIn(MOD, titles(plain))
+        self.assertNotIn(S, titles(plain))
+        # B may not see the package: nothing at all
+        self.assertIsNone(D.analysis_graph(self.records(), self.B, self.reg, "review_package|" + PKG2)["focus"])
+
+    def test_set_graph_links_its_session(self):
+        g = D.analysis_graph(self.records(), self.A, self.reg, "prediction_set|" + P2)
+        self.assertIn((S, CID), pairs_of(g))
+        self.assertIn((CID, P2), pairs_of(g))
+        self.assertEqual(g["nodes"][g["focus"]]["title"], P2)
+
     # ------------------------------------------------------------ known answers
     def test_session_graph_per_viewer(self):
         mine = {S, G1, G2, GS, LV, DS, MOD, EXS, DU}

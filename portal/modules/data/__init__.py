@@ -80,6 +80,11 @@ Rules:
     jobs and pulls; exports' image lists; prediction sets' source session, their packages, and the conversion a set
     was run on), then the lab graph's own edges downstream through item_graph. A hidden item is not in the filtered
     graph, so it is never linked or counted. A model's edge to another session's analysis is not followed.
+  - Item Graph (scope=item, item_graph): ancestors + descendants of the focus, except that a parent reached over a
+    "predictions" edge (the model that made a prediction set / package / revise job; ITEM_STOP_ROLES) is shown but
+    not climbed from, so a set's graph does not carry the model's training chain (feedback #32, TODO #127, 12-07).
+    A prediction set's / package's Graph (analysis_graph) also adds its source session and, when the viewer may
+    open it, the conversion it ran on: session -> conversion -> set. History's graph_model is still unchanged.
   - Plain words; every value is escaped; no script on the pages except the Lab graph's file /data/data.js.
 
 Package layout (round 11: data.py split, the code moved unchanged; the pages are byte-identical, checked with
@@ -111,8 +116,8 @@ from portal.modules.data.details import (  # noqa: F401
 from portal.modules.data.lineage import (  # noqa: F401
     LINEAGE_MAX_DEPTH, LINEAGE_MAX_NODES, LINEAGE_THUMBS, lineage_tree, locate)
 from portal.modules.data.graphs import (  # noqa: F401
-    GRAPH_CACHE_N, GRAPH_NODE_KEYS, GRAPH_SHORT, GRAPH_UNKNOWN_SESSION, ITEM_DOWNSTREAM_MAX, SOURCE_AT, SOURCE_COLS,
-    build_source_links, _graph_cache, graph_focus_key, hidden_matcher, _history_module, item_graph, lab_graph,
+    ANALYSIS_ENTITIES, GRAPH_CACHE_N, GRAPH_NODE_KEYS, GRAPH_SHORT, GRAPH_UNKNOWN_SESSION, ITEM_DOWNSTREAM_MAX,
+    ITEM_STOP_ROLES, SOURCE_AT, SOURCE_COLS, analysis_graph, build_source_links, _graph_cache, graph_focus_key, hidden_matcher, _history_module, item_graph, lab_graph,
     lab_graph_href, _recall, _remember, source_focus, source_graph, source_links)
 from portal.modules.data.render import (  # noqa: F401
     render_class_map, render_detail, render_lineage, render_rows, render_session_extras, render_used_by)

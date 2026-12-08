@@ -202,6 +202,16 @@ class ListTests(World):
         self.assertEqual(rows[REV_LAB]["status"], "finished")              # explicit beats applied
         self.assertEqual(rows[PRED_A]["status"], "in_progress")
 
+    def test_no_cards_is_not_finished_until_every_image_is_reviewed(self):
+        # feedback #39: a prediction package with no flagged objects has 0 Quick check cards; "0 of 0" must not
+        # read as finished (the hub's Open filter hid pred_ps_20261130_e7711b)
+        st = lambda **kw: RI._status("pred_x", {}, {}, **kw)
+        self.assertEqual(st(decided=0, cards=0, last_edit=None), "not_started")
+        self.assertEqual(st(decided=0, cards=0, last_edit=123.0), "in_progress")
+        self.assertEqual(st(decided=0, cards=0, last_edit=123.0, images_done=True), "finished")
+        self.assertEqual(st(decided=3, cards=3, last_edit=123.0), "finished")          # cards: unchanged
+        self.assertEqual(st(decided=1, cards=3, last_edit=123.0), "in_progress")
+
     def test_needs_you_order_and_rules(self):
         decide_all(self.pred_c)                                             # finished: not needed
         put(self.pred_b, "fixA_new.png", {"g104": {"v": "keep:EV", "t": 1}}, t=time.time() - 3600)
@@ -253,6 +263,10 @@ class ListTests(World):
     def test_bar_shows_images(self):
         """#26: the progress shows images next to cards; one image is singular; no count -> cards only (control)."""
         r = dict(self.rows(user("bas"))[PRED_A], cards=5, decided=1, mode="cards")
+        self.assertEqual(r["images_reviewed"], 0)                       # #99c: a prediction row counts Reviewed images
+        self.assertIn("1 of 5 cards · 0 of 32 images reviewed<", REV._bar(dict(r, n_images=32)))
+        self.assertIn("1 of 5 cards · 7 of 32 images reviewed<", REV._bar(dict(r, n_images=32, images_reviewed=7)))
+        r["images_reviewed"] = None                                     # rows without the count: as before
         self.assertIn("1 of 5 cards · 32 images<", REV._bar(dict(r, n_images=32)))
         self.assertIn("1 of 5 cards · 1 image<", REV._bar(dict(r, n_images=1)))
         self.assertIn("1 of 5 cards<", REV._bar(dict(r, n_images=None)))                  # control
