@@ -222,7 +222,9 @@ def objects_made_from(meta) -> str:
     return " · ".join(x for x in ("Object set", schema_of(meta), items) if x)
 
 
-def _status(pkg_id, records, applied, decided, cards, last_edit, closed=False) -> str:
+def _status(pkg_id, records, applied, decided, cards, last_edit, closed=False, images_done=False) -> str:
+    """images_done: every image has been marked reviewed. A package with no Quick check cards (no flagged objects)
+    is finished only then, never by '0 of 0 cards' (feedback #39: pred_ps_20261130_e7711b was hidden as finished)."""
     reg = (records.get("review_package") or {}).get(pkg_id)
     if isinstance(reg, dict) and _str(reg.get("status_by")) and reg.get("status") in REGISTRY_STATUS:
         return REGISTRY_STATUS[reg["status"]]
@@ -230,7 +232,7 @@ def _status(pkg_id, records, applied, decided, cards, last_edit, closed=False) -
         return "finished"
     if pkg_id in applied:
         return "applied"
-    if cards is not None and decided is not None and decided >= cards:
+    if cards is not None and decided is not None and decided >= cards and (cards > 0 or images_done):
         return "finished"
     if last_edit is not None or (decided or 0) > 0:
         return "in_progress"
@@ -280,7 +282,8 @@ def _row(d: Path, meta: dict, *, user, records, applied, proot, core: bool, hidd
     built = _epoch(meta.get("built")) or (_epoch(reg.get("built")) if isinstance(reg, dict) else None)
     closed = kind == "objects" and REV.object_set_closed(meta, reg if isinstance(reg, dict) else None)
     tree = kind == "objects" and (meta.get("mode") == "tree" or REV.object_mode(d) == "tree")
-    status = _status(pid, records, applied, decided, cards, last_edit, closed)
+    images_done = bool(prog) and bool(prog.get("images")) and (prog.get("reviewed") or 0) >= prog["images"]
+    status = _status(pid, records, applied, decided, cards, last_edit, closed, images_done)
     ps_dir = Path(proot) / pid[len("pred_"):] if kind == "prediction" and proot else None
     req = _read_json(ps_dir / "request.json") if ps_dir is not None else None
     req = req if isinstance(req, dict) else None
