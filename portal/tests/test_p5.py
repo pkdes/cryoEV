@@ -422,7 +422,7 @@ class MyReviews(unittest.TestCase):
         self.assertNotIn("Mine</a>", text)                            # Mine | All is admin only
 
     def test_admin_mine_and_all(self):
-        st, mine = self.get("/reviews/", "admin")
+        st, mine = self.get("/reviews/?show=mine", "admin")          # #99b: admins land on All; Mine is explicit
         self.assertEqual(st, 200)
         self.assertIn("pred_ps_20261103_ccccc3", mine.replace("/review/", " "))
         self.assertNotIn("ps_20261101_aaaaa1", mine)
@@ -433,6 +433,8 @@ class MyReviews(unittest.TestCase):
             self.assertIn(want, every)
         self.assertIn(">other<", every)
         self.assertIn(">bas<", every)
+        st, landing = self.get("/reviews/", "admin")                  # no show=: All for an admin (#99b)
+        self.assertIn("ps_20261101_aaaaa1", landing)
 
     def test_all_roles_200_and_gate(self):
         for who in ("admin", "adv", "bas", "other"):
